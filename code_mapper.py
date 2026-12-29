@@ -67,12 +67,13 @@ Classification, in this order. It stays blank when none applies.
 Command Class, Validation, Service Class and Impl Class
   Command Class  the command value of @CommandHandler(command = ..., validator = ...)
   Validation     the validator value of the same @CommandHandler
-  Service Class  the services used in the command class: the class named by the command value, the
-                 class that carries the @CommandHandler, or a class whose filename makes it a
-                 Command and that the endpoint uses. A service is a class or interface whose name
-                 ends in Service, or that is marked @Service. It counts as a field, parameter, local
-                 variable, static call, new object, getBean or getter, and also when the class
-                 itself is not in the repository
+  Service Class  every service of the file tab that the command class file imports, or names in
+                 its code (same package, wildcard import or full name need no import line). An
+                 imported service counts even when it is not used. Parent classes of the command
+                 are read too. When @CommandHandler is on one method, only that method counts.
+                 The command class is the one named by the command value, the class that carries
+                 the @CommandHandler, or a Command class that the endpoint uses. An imported
+                 ...Service class that is not in the repository is listed as well
   Impl Class     the implementations the endpoint calls, and those behind the Service Class
   An endpoint gets the @CommandHandler that is on its own method or controller, on the
   implementation it calls, or whose command or request type it uses. A value is shown
@@ -523,6 +524,16 @@ class Repository:
                 self.subtypes[parent].append(t)
         self.sql_maps = {n for text in self.xml_text.values() for n in re.findall(r'<mapper\s+namespace\s*=\s*"([^"]+)"', text)}
         self._index_beans()
+        # the services of the file tab: by filename, else by @Service
+        self.services = set()
+        for file in self.java.values():
+            if file.types and not self.is_test(file.rel):
+                name = file.rel.rsplit("/", 1)[-1]
+                main_type = next((t for t in file.types if t.name == name[:-5]), file.types[0])
+                named = type_from_name(name)
+                if named == "Service" or (not named and main_type.annotation("Service")
+                                          and not self.annotated(main_type, "Controller", "RestController")):
+                    self.services.add(main_type)
 
     def _index_beans(self):
         """Bean name -> definition. A name with two different definitions is not used at all."""
@@ -1342,20 +1353,21 @@ class Mapper:
             if (t, None) in places and only:
                 continue                                       # the whole class is read anyway
             starts = [only] if only else [m for p in repo.lineage(t) for m in p.methods if m.span]
-            for name, texts in self._services_in(self.code_of(starts, t), t).items():
+            for name, texts in self._services_in(self.code_of(starts, t), t, [] if only else repo.lineage(t)).items():
                 services[name] = unique(services.get(name, []) + texts)
         return services, unique(problems)
 
-    def _services_in(self, methods, ctx):
-        """Services used by this code, however the code gets hold of them."""
+    def _services_in(self, methods, ctx, classes):
+        """Services used by these methods, or imported or named anywhere in the files of these classes."""
         repo, declared, outside = self.repo, {}, {}
+        own = set(repo.lineage(ctx))                           # a class is not a service that it calls
 
         def add(type_text, owner, field=None):
             for name in re.findall(r"[\w.]+", type_text):
                 t, last = repo.resolve(name, owner), name.split(".")[-1]
                 if t:
                     options = repo.implementations(t, field or Field(name, "", "", []), ctx if repo.xml_beans_of.get(ctx) else owner)
-                    if type_from_name(t.name) == "Service" or any(x.annotation("Service") for x in [t] + options):
+                    if t not in own and any(x in repo.services for x in [t] + options):
                         if t not in declared or field and len(options) == 1:
                             declared[t] = options
                 elif type_from_name(last) == "Service":        # from a library or another repository
@@ -1385,8 +1397,16 @@ class Mapper:
                 if getter:
                     add(getter.returns, getter.owner)
             for target, _ in repo.looked_up(m.owner.file, m.owner, m.span):
-                if target and any(type_from_name(x.name) == "Service" or x.annotation("Service") for x in repo.lineage(target)):
+                if target and target not in own and any(x in repo.services for x in repo.lineage(target)):
                     declared[target] = [target]                # the bean name settles the implementation
+        for t in classes:
+            for field in t.fields.values():
+                add(field.type, t, field if simple(field.type) not in CONTAINERS else None)
+        for file in unique(t.file for t in classes):
+            names = set(file.imports.values()) | {source.rpartition(".")[0] for source in file.static_imports.values()}
+            names |= set(re.findall(r"(?<![\w.@])(?:[a-z_]\w*\.)*[A-Z]\w*", file.masked[file.code_start:]))
+            for name in sorted(names):
+                add(name, next(t for t in classes if t.file is file))
         # an interface and its implementation in the same code are one service
         for t in list(declared):
             for parent in repo.lineage(t)[1:]:
@@ -1414,7 +1434,7 @@ class Mapper:
             ep.handlers = [[t] for handlers in ep.handlers for t in handlers if not t.abstract]
         self._typed_handlers(ep, methods)
         services, problems = self._services(found, self._used_commands(methods, called))
-        names = list(services)
+        names = sorted(services)
         ep.services = (names if settled or not found or not names else [undetermined(" | ".join(names))]) + problems
         ep.command, ep.validation = unique(ep.command), unique(ep.validation)
         for handlers in ep.handlers:

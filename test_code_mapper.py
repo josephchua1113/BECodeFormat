@@ -266,7 +266,7 @@ class ServiceClass(unittest.TestCase):
              "a/PayServiceImpl": "@Service class PayServiceImpl implements PayService { public void pay(){} }",
              "a/OtherService": "@Service class OtherService { void other(){} }"}
     API = rest('@CommandHandler(command = %s, validator = "v") @PostMapping("/x") public String x(){return "";}')
-    BODY = "PayService s; PayDao d; OtherService unused; void execute(){ s.pay(); d.save(); }"
+    BODY = "PayService s; PayDao d; void execute(){ s.pay(); d.save(); }"
 
     def services(self, files):
         self.result = run({**self.PARTS, **files})
@@ -366,9 +366,33 @@ class ServiceClass(unittest.TestCase):
         self.assertEqual(("RateService", "Undetermined (RateService: no implementation found)"),
                          self.services({"a/Api": self.API % "PayCommand.class", "a/PayCommand": java}))
 
-    def test_unused_or_constant_only_is_not_listed(self):
-        java = "class PayCommand { OtherService o; PayService s; int go(){ s.pay(); return OtherService.LIMIT; } }"
-        self.assertEqual("PayService", self.services({"a/Api": self.API % "PayCommand.class", "a/PayCommand": java})[0])
+    def command_file(self, java, extra=None):
+        return self.services({"a/Api": self.API % "PayCommand.class", "a/PayCommand": java,
+                              "b/RateService": "public interface RateService {}", "b/RateServiceImpl": "public class RateServiceImpl implements RateService {}",
+                              "b/Ledger": "@Service public class Ledger {}", "b/RateUtil": "public class RateUtil {}", **(extra or {})})
+
+    def test_every_imported_service_of_the_file_tab(self):
+        got = self.command_file("import b.RateService;\nimport b.Ledger;\nimport b.RateUtil;\nclass PayCommand { }")
+        self.assertEqual(("Ledger, RateService", "Ledger, RateServiceImpl"), got)
+        self.assertEqual(["Service"] * 2, [self.result.kind("Ledger"), self.result.kind("RateService")])
+        self.assertEqual("None", self.command_file("import b.RateUtil;\nclass PayCommand { }")[0])
+
+    def test_services_without_an_import_line(self):
+        for java, want in (("class PayCommand { Object o = PayService.X; }", "PayService"),
+                           ("import b.*;\nclass PayCommand { RateService r; }", "RateService"),
+                           ("class PayCommand { b.RateService r; }", "RateService"),
+                           ("import static b.RateService.KEY;\nclass PayCommand { }", "RateService"),
+                           ("import b.*;\nclass PayCommand { }", "None"),
+                           ('class PayCommand { /* PayService */ String s = "PayService"; }', "None")):
+            self.assertEqual(want, self.command_file(java)[0], java)
+
+    def test_only_services_of_the_file_tab_count(self):
+        extra = {"b/AuditMapper": "@Service public class AuditMapper {}"}
+        self.assertEqual("None", self.command_file("import b.AuditMapper;\n@Service class PayCommand { AuditMapper m; }", extra)[0])
+
+    def test_the_command_is_not_its_own_service(self):
+        extra = {"a/BaseService": "abstract class BaseService { }"}
+        self.assertEqual("None", self.command_file("class PayCommand extends BaseService { }", extra)[0])
 
     def test_command_used_without_the_annotation(self):
         for body in ("c.run();", "bus.send(new PayCommand());", "bus.run(PayCommand.class);"):
