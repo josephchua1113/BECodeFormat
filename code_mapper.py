@@ -57,6 +57,11 @@ ENTITY_PREFIXES = ("tpib",)
 # a Mapper, ErrorMapper a Mapper and TpibUserRepository a DAO. False: the words and entity rules win.
 ENDING_WINS = True
 
+# Entity Function and Application Logging columns: the functions of a command class where reading
+# starts, and the logging functions whose calls are listed.
+PROCESS_FUNCTIONS = ("process",)
+LOGGING_FUNCTIONS = ("performApplicationLogging",)
+
 # Response wrappers that are peeled off: ApiSingleResponse<DataResponse> is shown as DataResponse.
 # The script prints other wrappers it meets, so you can add them here.
 RESPONSE_WRAPPERS = ("ApiSingleResponse",)
@@ -102,6 +107,16 @@ Command Class, Validation, Service Class and Impl Class
   implementation it calls, or whose command or request type it uses. A value is shown
   without quotes, .class or surrounding < >.
 
+Entity Function and Application Logging
+  Entity Function      the code lines that name a type the file tab classifies as Entity, use a
+                       variable of such a type, or call a function that returns one
+  Application Logging  the code lines that call performApplicationLogging
+  Both read the process function of the command class (or the method that carries the
+  @CommandHandler), the functions of the same class that it calls, and the service functions
+  that it calls directly. A service that is called by another service is not read.
+  Each entry is the whole statement, on one line and without comments, one entry per line in
+  the cell. When a service has several possible implementations they are named as Undetermined.
+
 Mapping status
   Mapped         a chain of references in the code links an endpoint to the file.
                  A config file is mapped when it wires, or gives a property to, a mapped class
@@ -120,6 +135,7 @@ import os
 import re
 import sys
 import xml.etree.ElementTree as ET
+from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -294,6 +310,16 @@ def java_type(rel, main_type):
     return ending, "filename ending"
 
 
+def one_line(code):
+    """Code that spans several source lines, on one line; strings are left as they are."""
+    def join(m):
+        if not m[0].isspace():
+            return m[0]
+        glued = "\n" in m[0] and (code[:m.start()].endswith("(") or code[m.end():m.end() + 1] in (".", ")"))
+        return "" if glued else " "
+    return re.sub(JAVA_TOKEN.pattern + r"|\s+", join, code).strip()
+
+
 def undetermined(detail):
     return f"{UNKNOWN} ({detail})"
 
@@ -361,7 +387,7 @@ class JavaFile:
     def __init__(self, path, rel):
         self.path, self.rel = path, rel
         self.clean, self.masked = strip_java(read_text(path))
-        self.pairs = match_brackets(self.masked)
+        self.pairs, self._openers = match_brackets(self.masked), None
         m = re.search(r"^\s*package\s+([\w.]+)\s*;", self.masked, re.M)
         self.package = m[1] if m else ""
         self.imports, self.wildcards, self.static_imports = {}, [], {}
@@ -395,6 +421,12 @@ class JavaFile:
             found.append(Annotation(m[1], args))
             text = text[:m.start() - start] + " " * (stop - m.start()) + text[stop - start:]
             pos = stop
+
+    def openers(self):
+        """Closing bracket position -> opening bracket position."""
+        if self._openers is None:
+            self._openers = {close: start for start, close in self.pairs.items()}
+        return self._openers
 
     def _members(self, start, end, owner):
         begin, pos, assigned = start, start, False
@@ -889,7 +921,7 @@ class Endpoint:
     def __init__(self, url, http, controller, handler):
         self.url, self.http, self.controller, self.handler = url, http, controller, handler
         self.command, self.validation, self.request, self.response, self.impl = [], [], [], [], []
-        self.services = []
+        self.services, self.entity_lines, self.logging_lines = [], [], []
         self.request_types, self.response_types, self.views, self.handlers = [], [], [], []
 
 
@@ -898,6 +930,7 @@ class Mapper:
         self.repo = repo
         self.endpoints = []
         self.legacy_controllers = set()
+        self.without_process, self._local_cache = [], {}
         self.command_handlers, self.linked = self._command_handlers(), set()
         self._annotated_endpoints()
         self._xml_endpoints()
@@ -1415,6 +1448,7 @@ class Mapper:
                 elif on_controller and not commands and not name.startswith(UNKNOWN):
                     problems.append(undetermined(f"{name}: command class not found"))
         places += [(o, None) for t in commands for o in repo.concrete(t) if len(repo.concrete(t)) == 1]
+        self.places = [(t, only) for t, only in unique(places) if not only or (t, None) not in places]
         services = {}
         for t, only in places:
             if (t, None) in places and only:
@@ -1501,6 +1535,7 @@ class Mapper:
             ep.handlers = [[t] for handlers in ep.handlers for t in handlers if not t.abstract]
         self._typed_handlers(ep, methods)
         services, problems = self._services(found, self._used_commands(methods, called))
+        self._code_lines(ep, settled or not found, problems)
         names = sorted(services)
         ep.services = (names if settled or not found or not names else [undetermined(" | ".join(names))]) + problems
         ep.command, ep.validation = unique(ep.command), unique(ep.validation)
@@ -1511,6 +1546,325 @@ class Mapper:
         if settled or not found:
             ep.impl += [text for texts in services.values() for text in texts]
         ep.impl = unique(ep.impl)
+
+    # ---- code lines of the process function
+    def _code_lines(self, ep, settled, problems):
+        """Fill the Entity Function and Application Logging columns from the command classes in self.places."""
+        repo, starts = self.repo, []
+        for t, only in self.places:
+            found, seen = [only] if only else [], set()
+            for m in [] if only else [m for p in repo.lineage(t) for m in p.methods if m.span and m.name in PROCESS_FUNCTIONS]:
+                key = (m.name, tuple(simple(p.type) for p in m.params))
+                if key not in seen:                            # an overridden one only runs through super
+                    seen.add(key)
+                    found.append(m)
+            if found:
+                starts.append((t, found))
+            else:
+                self.without_process.append(t.name)
+        if not settled and len(self.places) > 1:
+            ep.entity_lines = ep.logging_lines = [undetermined(" | ".join(unique(t.name for t, _ in self.places)))]
+            return
+        code, notes = [], []                                   # [(class, method)], [(label, [methods per candidate])]
+        for t, found in starts:
+            own = self.code_of(found, t)
+            code += [(t, m) for m in own]
+            for m in own:
+                for service, options, name, count in self._service_calls(m, t):
+                    bodies = [(o, self._method_bodies(o, name, count)) for o in options]
+                    if len(bodies) == 1:
+                        code += [(o, x) for o, found_in in bodies for x in self.code_of(found_in, o)]
+                    elif bodies:
+                        notes.append((undetermined(f"{service.name}.{name}: {' | '.join(o.name for o in options)}"),
+                                      [(o, x) for o, found_in in bodies for x in self.code_of(found_in, o)]))
+        for column, find in ((ep.entity_lines, self._entity_uses), (ep.logging_lines, self._logging_calls)):
+            done = set()
+            for t, m in code:
+                if m not in done:
+                    done.add(m)
+                    column += self.statements(m, find(m, t))
+            column += unique(note for note, methods in notes if any(find(m, t) for t, m in methods))
+            column += problems
+
+    def _method_bodies(self, t, name, count):
+        """The function that runs when t.name(...) is called with this many arguments; same-count overloads all stay."""
+        for p in self.repo.lineage(t):
+            found = [m for m in p.methods if m.span and m.name == name and self.accepts(m, count)]
+            if found:
+                return found
+        return []
+
+    def _service_calls(self, method, ctx):
+        """(service, implementation candidates, function, argument count) for each service call in the method."""
+        repo, file, calls = self.repo, method.owner.file, []
+        own = set(repo.lineage(ctx))
+        for m in re.compile(r"(?:\.|::)\s*(\w+)\b\s*(\(?)").finditer(file.masked, *method.span):
+            if not m[2] and not m[0].startswith("::"):
+                continue
+            start = self.expression_start(file, m.start())
+            text, at = file.clean[start:m.start()], start
+            service = self.type_at(text, method, at, ctx)
+            if not service or service in own:
+                continue
+            options = self._behind(text, method, at, ctx, service)
+            if not any(x in repo.services for x in [service] + options):
+                continue
+            if m[2]:
+                counts = [len(split_top(file.clean[m.end():file.pairs.get(m.end() - 1, m.end())]))]
+            else:
+                counts = sorted({len(x.params) for o in options for p in repo.lineage(o) for x in p.methods if x.name == m[1]})
+            calls += [(service, options, m[1], count) for count in counts]
+        return calls
+
+    def _behind(self, text, method, at, ctx, service, depth=0):
+        """Classes that can be behind a service expression; one when the code settles it."""
+        repo, owner = self.repo, method.owner
+        text = re.sub(r"^this\s*\.\s*", "", text.strip())
+        if re.fullmatch(r"\w+", text) and depth < 4:
+            declared = self.declaration(text, method, at)
+            if declared:
+                body, base = owner.file.masked[slice(*method.span)], method.span[0]
+                values = []
+                for m in re.finditer(rf"(?<![\w.]){re.escape(text)}\s*=(?!=)\s*([^;]*)", body):
+                    if self.declaration(text, method, base + m.end()) != declared:
+                        continue
+                    value = owner.file.clean[base + m.start(1):base + m.end(1)].strip()
+                    if value != "null":
+                        values.append(self._behind(value, method, base + m.start(1), ctx, service, depth + 1))
+                return unique(o for v in values for o in v) or repo.concrete(service)
+            holder, field = repo.field_of(owner, text)
+            if field:
+                return repo.implementations(service, field, ctx if repo.xml_beans_of.get(ctx) else holder)
+        made = re.match(r"new\s+([\w.]+)", text)
+        if made and repo.resolve(made[1], owner):
+            return [repo.resolve(made[1], owner)]
+        found = [t for t, _ in repo.looked_up(owner.file, owner, (at, at + len(text)))]
+        if len(found) == 1 and found[0] and not found[0].abstract and service in repo.lineage(found[0]):
+            return found                                       # the bean name settles the implementation
+        return repo.concrete(service)
+
+    def is_entity(self, name, ctx):
+        """True when the name is a type that the file tab classifies as Entity."""
+        t = self.repo.resolve(name, ctx)
+        if t:
+            rel = t.file.rel
+            main = next((x for x in t.file.types if x.name == rel.rsplit("/", 1)[-1][:-5]), t.file.types[0])
+            return java_type(rel, main)[0] == "Entity"
+        last = simple(name)                                    # from a library or another repository
+        source = name if "." in name else (ctx.file.imports.get(last) or "")
+        if last in WRAPPERS or source.startswith(("java.", "javax.", "jakarta.", "org.springframework.", "org.apache.")):
+            return False
+        prefixed = last.lower().startswith(tuple(p.lower() for p in ENTITY_PREFIXES))
+        return (bool(source) or prefixed) and java_type(last + ".java", None)[0] == "Entity"
+
+    def _entity_uses(self, method, ctx):
+        """Positions in the method where an entity type, or a value of one, is used."""
+        file, owner, found = method.owner.file, method.owner, []
+        for m in re.compile(r"(?<![\w.])(?:[a-z_]\w*\.)*[A-Z]\w*").finditer(file.masked, *method.span):
+            if self.is_entity(m[0], owner):
+                found.append((m.start(), m.end()))
+        for m in re.compile(r"(?<![\w.])(this\s*\.\s*)?([a-z_$]\w*)\b(?!\s*\()").finditer(file.masked, *method.span):
+            kind, where = self.variable_type(m[2], method, m.start(), ctx, bool(m[1]))
+            if kind and self.is_entity(kind, where):
+                found.append((m.start(), m.end()))
+        for m in re.compile(r"\b\w+\s*\(").finditer(file.masked, *method.span):
+            close = file.pairs.get(m.end() - 1)
+            if close:
+                start = self.expression_start(file, close + 1)
+                kind, where = self.type_text_at(file.clean[start:close + 1], method, start, ctx)
+                if kind and self.is_entity(kind, where):
+                    found.append((m.start(), m.end()))
+        return sorted(found)
+
+    def _logging_calls(self, method, ctx):
+        """Positions of the calls to a logging function; the logging function itself is not read."""
+        if method.name in LOGGING_FUNCTIONS:
+            return []
+        file, names = method.owner.file, "|".join(map(re.escape, LOGGING_FUNCTIONS))
+        return [(m.start(), file.pairs.get(m.end() - 1, m.end() - 1) + 1) for m in re.compile(
+            rf"\b(?:{names})\s*\(|(?<=::)\s*(?:{names})\b").finditer(file.masked, *method.span)]
+
+    @staticmethod
+    def expression_start(file, end):
+        """Start of the call chain that ends at this position: a.b(c).d, ((X) y), new X(z)."""
+        code, back = file.masked, file.openers()
+        pos = end
+        while True:
+            at = pos
+            while at > 0 and code[at - 1].isspace():
+                at -= 1
+            if at and code[at - 1] == ")" and at - 1 in back:
+                at = back[at - 1]
+                word = re.search(r"(\w*)\s*$", code[max(0, at - 200):at])
+                if word[1] and word[1] not in ("return", "if", "while", "for", "switch", "throw", "else", "catch", "assert"):
+                    at -= len(word[0])
+            else:
+                word = re.search(r"\w*$", code[max(0, at - 200):at])
+                if not word[0]:
+                    return pos
+                at -= len(word[0])
+            pos = at
+            before = code[max(0, at - 200):at]
+            dot = re.search(r"\.\s*$", before)
+            if not dot:
+                new = re.search(r"\bnew\s+$", before)
+                return pos - len(new[0]) if new else pos
+            pos = at - len(dot[0])
+
+    LOCAL = re.compile(r"(?<![\w.])((?:[a-z_]\w*\.)*[A-Z][\w.]*(?:\s*<[^;=(){}]*>)?(?:\s*\[\s*\])*|var)\s+"
+                       r"(\w+)\s*(?=[=;:,)&|])")
+
+    def _locals(self, method):
+        """{name: [(position, type text, span of the initial value, end of its scope)]} of one method, read once."""
+        if method in self._local_cache:
+            return self._local_cache[method]
+        file, (begin, end), found = method.owner.file, method.span, defaultdict(list)
+        blocks = sorted((o, c) for o, c in file.pairs.items() if begin <= o and c <= end)
+        open_blocks, k = [], 0
+        for m in self.LOCAL.finditer(file.masked, begin, end):
+            while k < len(blocks) and blocks[k][0] < m.start():
+                open_blocks.append(blocks[k])
+                k += 1
+            open_blocks = [x for x in open_blocks if x[1] >= m.end()]
+            first, last = open_blocks[-1] if open_blocks else (None, end)
+            if first is not None and file.masked[first] == "(":    # for (X x : ...), catch, try, (X x) -> ...
+                rest = re.compile(r"\s*(?:->\s*)?").match(file.masked, last + 1).end()
+                if file.masked[rest] == "{":
+                    last = file.pairs.get(rest, last)
+                elif re.search(r"\b(?:if|while)\s*$", file.masked[max(0, first - 10):first]):
+                    last = end                                 # if (!(o instanceof X x)) return;
+                else:
+                    last = file.masked.find(";", rest, end)
+            value = re.compile(r"\s*=\s*([^;]*)").match(file.masked, m.end())
+            found[m[2]].append((m.start(), m[1], value and (value.start(1), value.end(1)), last))
+        self._local_cache[method] = found
+        return found
+
+    def declaration(self, name, method, at):
+        """The local variable (see _locals) or parameter that a name means at this position, or None."""
+        known = [d for d in self._locals(method).get(name, ()) if d[0] <= at <= d[3]]
+        if known:
+            return known[-1]
+        param = next((p for p in method.params if p.name == name), None)
+        return (-1, param.type, None, None) if param else None
+
+    def variable_type(self, name, method, at, ctx, of_this=False, depth=0):
+        """(type text, class whose imports apply) of a variable at this position; ('', None) when unknown."""
+        declared = None if of_this else self.declaration(name, method, at)
+        if declared:
+            if declared[1] != "var":
+                return declared[1], method.owner
+            if not declared[2] or depth > 6:
+                return "", None
+            start, end = declared[2]
+            return self.type_text_at(method.owner.file.clean[start:end], method, start, ctx, depth + 1)
+        owner, field = self.repo.field_of(method.owner, name)
+        return (field.type, owner) if field else ("", None)
+
+    def type_at(self, text, method, at, ctx):
+        kind, where = self.type_text_at(text, method, at, ctx)
+        return self.repo.resolve(kind, where) if kind else None
+
+    def type_text_at(self, text, method, at, ctx, depth=0):
+        """(type text, class whose imports apply) of an expression when the code states it."""
+        repo, owner, unknown = self.repo, method.owner, ("", None)
+        at += len(text) - len(text.lstrip())
+        text = text.strip()
+        if not text or depth > 12:
+            return unknown
+        masked, again = strip_java(text)[1], lambda t, offset: self.type_text_at(t, method, at + offset, ctx, depth + 1)
+        pairs = match_brackets(masked)
+        m = re.match(r"\(\s*((?:[a-z_]\w*\.)*[A-Z][\w.]*(?:\s*<[\w\s.,<>?]*>)?(?:\[\s*\])*)\s*\)\s*(?=[\w(])", masked)
+        if m:                                                  # a cast holds for the whole chain after it
+            return m[1], owner
+        if text[0] == "(" and pairs.get(0) == len(text) - 1:
+            return again(text[1:-1], 1)
+        m = re.fullmatch(r"(this\s*\.\s*)?([a-z_$]\w*)", text)
+        if m:
+            return self.variable_type(m[2], method, at, ctx, bool(m[1]), depth + 1) if m[2] not in ("this", "null") else (
+                (ctx.name, ctx) if m[2] == "this" else unknown)
+        if re.fullmatch(r"(?:[a-z_]\w*\.)*[A-Z]\w*(?:\.[A-Z]\w*)*", text) and repo.resolve(text, owner):
+            return text, owner                                 # a static call
+        m = re.match(r"new\s+([\w.]+)\s*(<[^()]*>)?\s*\(", masked)
+        if m and pairs.get(m.end() - 1) == len(text) - 1:
+            return m[1], owner
+        opener = next((o for o, c in pairs.items() if c == len(text) - 1), None)
+        name = re.search(r"(\w+)\s*$", masked[:opener]) if opener is not None else None
+        if not name:
+            return unknown
+        head, args = masked[:name.start()].rstrip(), text[opener + 1:-1]
+        given = split_top(args)
+        if name[1] in BEAN_LOOKUPS and given:
+            of_class = re.fullmatch(r"([\w.]+)\s*\.\s*class", given[-1])
+            if of_class:
+                return of_class[1], owner
+            names = repo.strings(given[0], owner)
+            bean = repo.type_of_bean(names[0]) if names else None
+            if bean:
+                return bean.name, bean
+        if head.endswith("."):
+            kind, where = again(text[:len(head) - 1], 0)
+        elif head:
+            return unknown                                     # an operator: not one call chain
+        else:
+            kind, where = ctx.name, ctx
+        if not kind:
+            return unknown
+        if simple(kind) in CONTAINERS | {"Optional", "Iterator", "ArrayList", "LinkedList", "HashMap"}:
+            inside = type_args(kind)
+            return (inside[-1], where) if inside and name[1] in (
+                "get", "next", "getFirst", "getLast", "remove", "orElse", "orElseThrow", "orElseGet") else unknown
+        target = repo.resolve(kind, where)
+        for t in repo.lineage(target) if target else []:
+            returns = {c.returns for c in t.methods if c.name == name[1] and self.accepts(c, len(given))}
+            if returns:
+                return (returns.pop(), t) if len(returns) == 1 else unknown
+        return unknown
+
+    @staticmethod
+    def statements(method, uses):
+        """The whole statements that hold these positions, in code order, each as one line without comments."""
+        if not uses:
+            return []
+        file, (begin, end) = method.owner.file, method.span
+        code, back, parts, stack, start, last = file.masked, file.openers(), [], [], begin, ""
+        for i in range(begin, end):
+            ch = code[i]
+            if ch == "(":
+                stack.append(ch)
+            elif ch == "{":
+                before = last
+                if before and before in "]=,(" or (before == "{" and stack[-1:] == ["array"]):
+                    stack.append("array")                      # new X[] { a, b } is part of the statement
+                else:
+                    stack.append(ch)
+                    parts.append((start, i + 1))
+                    start = i + 1
+            elif ch in ")}":
+                if (stack.pop() if stack else "") == "{":
+                    parts.append((start, i))
+                    start = i + 1
+            elif ch == ";" and stack[-1:] != ["("]:
+                parts.append((start, i + 1))
+                start = i + 1
+            last = last if ch.isspace() else ch
+        parts.append((start, end))
+        starts = [p[0] for p in parts]
+        part_at = lambda pos: parts[bisect_right(starts, pos) - 1]
+        spans = []
+        for first, final in uses:
+            a, b = part_at(first)[0], part_at(final - 1)[1]
+            while True:                                        # the tail of f(() -> { ... }, x) belongs to f
+                heads = [back[i] for i in range(a, b) if code[i] == ")" and begin <= back.get(i, a) < a]
+                if not heads:
+                    break
+                a = part_at(min(heads))[0]
+            spans.append((a, b))
+        kept = []                                              # without those inside another one
+        for a, b in sorted(set(spans), key=lambda s: (s[0], -s[1])):
+            if not kept or b > kept[-1][1]:
+                kept.append((a, b))
+        return [one_line(file.clean[a:b]) for a, b in kept]
 
     def _describe_legacy(self, ep, t, bean):
         repo = self.repo
@@ -1532,6 +1886,7 @@ class Mapper:
         starts = [m for m in methods if m.name == action] if multi else [m for m in methods if m.name in LEGACY_HANDLERS]
         if not starts or (multi and bean and any(repo.bean_property(bean, "methodNameResolver"))):
             ep.command = ep.validation = ep.request = ep.response = ep.services = ep.impl = [UNKNOWN]
+            ep.entity_lines = ep.logging_lines = [UNKNOWN]
             ep.handler = UNKNOWN                               # the code does not show which method runs
             return
         ep.handler = ", ".join(unique(m.name for m in starts))
@@ -1838,14 +2193,18 @@ def main():
                      + ([f"{kind or 'Not identified'}: {kind_why}. {mapping}: {mapping_why}."] if ADD_EVIDENCE_COLUMN else []))
     order = {label: i for i, label in enumerate(CLASSIFICATION_TYPES)}
     files.sort(key=lambda f: (order.get(f[1].split(",")[0], len(order)), f[1], f[0].lower(), f[2]))
-    headers = ["URL", "Command Class", "Validation", "Request Object", "Response Object", "Service Class", "Impl Class"]
-    widths = [48, 30, 34, 34, 38, 34, 38]
+    headers = ["URL", "Command Class", "Validation", "Request Object", "Response Object", "Service Class", "Impl Class",
+               "Entity Function", "Application Logging"]
+    widths = [48, 30, 34, 34, 38, 34, 38, 80, 80]
     if ADD_CONTROLLER_COLUMNS:
         headers += ["HTTP Method", "Controller", "Controller Method"]
         widths += [14, 34, 30]
     rows = []
     for ep in sorted(mapper.endpoints, key=lambda e: (e.url, e.http, e.controller.name)):
         row = [ep.url] + [", ".join(v) or NO_VALUE for v in (ep.command, ep.validation, ep.request, ep.response, ep.services, ep.impl)]
+        row += ["\n".join(v) or NO_VALUE for v in (ep.entity_lines, ep.logging_lines)]
+        if max(map(len, row)) > 32767:
+            warnings.append(f"{ep.url}: a cell has more text than Excel allows and is cut off at 32,767 characters")
         rows.append(row + [ep.http or "Any", ep.controller.name, ep.handler] if ADD_CONTROLLER_COLUMNS else row)
 
     book = Workbook()
@@ -1859,6 +2218,10 @@ def main():
     count = lambda value: sum(f[3] == value for f in files)
     print(f"Files: {len(files)}  mapped: {count('Mapped')}  unmapped: {count('Unmapped')}  "
           f"undetermined: {count(UNKNOWN)}  endpoints: {len(rows)}")
+    if mapper.without_process:
+        names = unique(mapper.without_process)
+        print(f"Command classes without a {' / '.join(PROCESS_FUNCTIONS)} function, so without entity and logging lines: "
+              f"{', '.join(names[:10])}{' ...' if len(names) > 10 else ''}. See PROCESS_FUNCTIONS.")
     wrapped = unique(m[1] for ep in mapper.endpoints for text in ep.response
                      for m in [re.match(r"(\w*Response\w*)<", text)] if m)
     if wrapped:

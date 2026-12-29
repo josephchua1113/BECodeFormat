@@ -312,6 +312,145 @@ class CommandHandlerAnnotation(unittest.TestCase):
         self.assertEqual("Mapped", self.result.status("GoValidator"))
 
 
+class CodeLines(unittest.TestCase):
+    """The Entity Function and Application Logging columns."""
+    API = rest('@CommandHandler(command = PayCommand.class, validator = "v") @PostMapping("/x") public String x(){return "";}')
+    PARTS = {"a/entity/Loan": "public class Loan { public Loan next; public void setCode(String c){} public Role getRole(){ return null; } public String getCode(){ return null; } }",
+             "a/entity/Role": "public class Role { public String getName(){ return null; } }",
+             "a/TpibRate": "public class TpibRate { static int MAX; static void load(){} void fill(int a, int b){} }",
+             "a/Plain": "class Plain { void run(){} String getCode(){ return null; } }",
+             "a/LoanDao": "import a.entity.*; interface LoanDao { Loan find(int id); java.util.List<Loan> all(); java.util.Optional<Loan> maybe(); void save(Object o); }",
+             "a/PayService": "interface PayService { void pay(int a); }"}
+
+    def lines(self, body, members="", extra=None, imports="import a.entity.*;"):
+        files = {**self.PARTS, "a/Api": self.API, "a/PayCommand": imports + "\nclass PayCommand { LoanDao dao; %s\n public Object process(Req r) throws Exception {\n%s\n} }"
+                 % (members, body), **(extra or {})}
+        self.result = run(files)
+        row = self.result.row()
+        return row["Entity Function"], row["Application Logging"]
+
+    def test_entity_calls_are_whole_lines_in_code_order(self):
+        got = self.lines("""
+            Plain p = new Plain();
+            Loan loan = new Loan();
+            try {
+                p.run();
+                loan.setCode("A;B{"); // note
+                p.getCode();
+                if (loan.getCode() == null) {
+                    dao.save(loan);
+                }
+            } catch (Exception e) { p.run(); }
+            TpibRate.load();""")[0]
+        self.assertEqual(["Loan loan = new Loan();", 'loan.setCode("A;B{");', "if (loan.getCode() == null) {", "dao.save(loan);", "TpibRate.load();"],
+                         got.split("\n"))
+
+    def test_a_call_over_several_lines_is_one_entry(self):
+        got = self.lines("""TpibRate rate = null;
+            rate.fill(1, // first
+                      2);
+            performApplicationLogging("a  b",
+                new Object[] { 1,
+                  2 },
+                "end");""")
+        self.assertEqual(("TpibRate rate = null;\nrate.fill(1, 2);", 'performApplicationLogging("a  b", new Object[] { 1, 2 }, "end");'), got)
+
+    def test_every_way_to_hold_an_entity(self):
+        for member, code, want in (
+                ("Loan f;", "f.setCode(null);", 1), ("Loan f;", "this.f.setCode(null);", 1),
+                ("", "dao.find(1).setCode(null);", 1), ("", "var x = dao.find(1); x.setCode(null);", 2),
+                ("", "dao.maybe().get().setCode(null);", 1), ("", "for (Loan x : dao.all()) { x.setCode(null); }", 2),
+                ("", "Object o = (Loan) r.get();", 1), ("", "java.util.List<Loan> all = dao.all();", 1),
+                ("", "dao.all().forEach((Loan x) -> x.setCode(null));", 1), ("", "run(Loan::getCode);", 1),
+                ("", "a.entity.Loan x = null;", 1), ("Loan own(){ return null; }", "own().setCode(null);", 1),
+                ("", "return dao.find(1);", 1), ("", "Object o = r; if (o instanceof Loan x) { x.setCode(null); }", 2),
+                ("", "for (int i = 0; i < TpibRate.MAX; i++) { r.a(); }", 1),
+                ("", 'r.log("Loan loan"); /* Loan x; */ // Loan y;', 0), ("", "Loaner x = null; x.go();", 0),
+                ("", "ResponseEntity<String> x = null; x.getBody();", 0), ("", "Plain f = null; f.run();", 0),
+                ("Loan f;", "Plain f = null; f.run();", 0),
+                ("", "for (Loan x : r) { r.a(); } for (Plain x : r) { x.run(); }", 1),
+                ("", "var all = dao.all(); all.get(0).setCode(null);", 1), ("", "Loan x = null; r.a(); for (Plain p : r) { x.setCode(null); p.run(); }", 2),
+                ("", "{ Plain x = null; x.run(); } { Loan x = null; x.setCode(null); }", 2)):
+            got = self.lines(code, member)[0]
+            self.assertEqual(want, 0 if got == "None" else len(got.split("\n")), (code, got))
+
+    def test_entity_by_annotation_and_from_a_library(self):
+        extra = {"a/Client": "@Entity class Client { void go(){} }"}
+        self.assertEqual("Client c = null;\nc.go();", self.lines("Client c = null; c.go();", extra=extra)[0])
+        self.assertEqual("TpibOther o = null;\no.go();", self.lines("TpibOther o = null; o.go();", imports="import lib.TpibOther;")[0])
+        self.assertEqual("None", self.lines("TpibOtherRepository o = null; o.go(); HttpEntity h; h.go();")[0])
+
+    def test_only_process_and_what_it_calls(self):
+        got = self.lines("help();", """void help(){ Loan a = null; performApplicationLogging("h"); }
+            void unused(){ Loan b = null; performApplicationLogging("u"); }""")
+        self.assertEqual(("Loan a = null;", 'performApplicationLogging("h");'), got)
+
+    def test_logging_calls(self):
+        got = self.lines("""performApplicationLogging("1"); this.performApplicationLogging("2");
+            helper.performApplicationLogging("3"); // performApplicationLogging("no");
+            r.log("performApplicationLogging(x)"); performApplicationLoggingOther();
+            String id = performApplicationLogging("4");
+            if (performApplicationLogging("5")) { r.a(); }
+            performApplicationLogging("1");""", 'String performApplicationLogging(String s){ return performApplicationLogging(s, 1); }')[1]
+        self.assertEqual(['performApplicationLogging("1");', 'this.performApplicationLogging("2");', 'helper.performApplicationLogging("3");',
+                          'String id = performApplicationLogging("4");', 'if (performApplicationLogging("5")) {', 'performApplicationLogging("1");'],
+                         got.split("\n"))
+
+    def test_logging_with_a_block_as_argument(self):
+        got = self.lines("""performApplicationLogging(() -> { r.a(); r.b(); }, "x");
+            r.run(() -> { performApplicationLogging("in"); });""")[1]
+        self.assertEqual('performApplicationLogging(() -> { r.a(); r.b(); }, "x");\nperformApplicationLogging("in");', got)
+
+    IMPL = ("import a.entity.*; @Service %s class PayServiceImpl implements PayService { public void pay(int a){ Loan s = null; performApplicationLogging(\"s\"); deep(); } "
+            "void deep(){ s2.pay(); TpibRate.load(); } void other(){ Loan no = null; performApplicationLogging(\"no\"); } "
+            "public void pay(int a, int b){ Loan two = null; } }")
+
+    def test_lines_of_the_called_service_functions(self):
+        want = ("Loan c = null;\nLoan s = null;\nTpibRate.load();", 'performApplicationLogging("s");')
+        extra = {"a/PayServiceImpl": self.IMPL % ""}
+        lookup = {**extra, "a/PayServiceImpl": self.IMPL.replace("@Service", '@Service("payBean")') % "",
+                  "a/PayService": 'interface PayService { String ID = "payBean"; void pay(int a); }',
+                  "a/SlowImpl": "@Service class SlowImpl implements PayService { public void pay(int a){ Loan slow = null; } }"}
+        for members, code, files in (
+                ("@Autowired PayService s;", "Loan c = null; s.pay(1); s.pay(2);", extra),
+                ("PayService svc(){ return null; }", "Loan c = null; svc().pay(1);", extra),
+                ("", "Loan c = null; PayService s = (PayService) Ctx.getService(PayService.ID); s.pay(1);", lookup),
+                ("", "Loan c = null; PayService s = null; try { s = (PayService) Ctx.getService(PayService.ID); s.pay(1); } catch (Exception e) {}", lookup),
+                ("", "Loan c = null; ((PayService) Ctx.getService(PayService.ID)).pay(1);", lookup),
+                ("", "Loan c = null; Ctx.getBean(PayService.class).pay(1);", extra)):
+            self.assertEqual(want, self.lines(code, members, files), code)
+
+    def test_service_with_two_implementations(self):
+        extra = {"a/PayServiceImpl": self.IMPL % "", "a/SlowImpl": "@Service class SlowImpl implements PayService { public void pay(int a){} }"}
+        note = "Undetermined (PayService.pay: PayServiceImpl | SlowImpl)"
+        self.assertEqual((note, note), self.lines("s.pay(1);", "@Autowired PayService s;", extra))
+
+    def test_a_service_called_by_a_service_is_not_read(self):
+        extra = {"a/PayServiceImpl": "@Service class PayServiceImpl implements PayService { DeepService d; public void pay(int a){ d.go(); } }",
+                 "a/DeepService": '@Service class DeepService { void go(){ performApplicationLogging("deep"); } }'}
+        self.assertEqual(("None", "None"), self.lines("s.pay(1);", "PayService s;", extra))
+
+    def test_process_in_the_parent_class(self):
+        base = 'abstract class Base { Object process(Req r){ performApplicationLogging("base"); run(); } abstract void run(); }'
+        got = run({**self.PARTS, "a/Api": self.API, "a/Base": base,
+                   "a/PayCommand": 'class PayCommand extends Base { void run(){ performApplicationLogging("child"); } }'}).row()
+        self.assertEqual('performApplicationLogging("base");\nperformApplicationLogging("child");', got["Application Logging"])
+        got = self.lines("super.process(r);", extra={"a/PayCommand": 'class PayCommand extends Base { Object process(Req r){ return 1; } void run(){} }', "a/Base": base})
+        self.assertEqual("None", got[1])
+
+    def test_no_process_function_is_reported(self):
+        r = run({**self.PARTS, "a/Api": self.API, "a/PayCommand": "class PayCommand { void execute(){ performApplicationLogging(1); } }"})
+        self.assertEqual("None", r.row()["Application Logging"])
+        self.assertIn("without a process function, so without entity and logging lines: PayCommand", r.log)
+
+    def test_the_method_with_the_annotation(self):
+        api = rest('Bus bus; @PostMapping("/x") public String x(){ bus.send(new PayCommand()); return ""; }')
+        handler = ("class PayHandler { @CommandHandler(command = PayCommand.class) void on(PayCommand c){ performApplicationLogging(1); } "
+                   "void process(){ performApplicationLogging(2); } }")
+        r = run({"a/Api": api, "a/Bus": "class Bus {}", "a/PayCommand": "class PayCommand {}", "a/PayHandler": handler})
+        self.assertEqual("performApplicationLogging(1);", r.row()["Application Logging"])
+
+
 class ServiceClass(unittest.TestCase):
     PARTS = {"a/PayService": "interface PayService { void pay(); }", "a/PayDao": "@Repository class PayDao { void save(){} }",
              "a/PayServiceImpl": "@Service class PayServiceImpl implements PayService { public void pay(){} }",
@@ -653,7 +792,7 @@ class Endpoints(unittest.TestCase):
             book = openpyxl.load_workbook(next(Path(folder, "out").glob("*.xlsx")))
             self.assertEqual([["Filename", "Classification", "Filepath", "Mapped / Unmapped"],
                               ["URL", "Command Class", "Validation", "Request Object", "Response Object",
-                               "Service Class", "Impl Class"]],
+                               "Service Class", "Impl Class", "Entity Function", "Application Logging"]],
                              [[c.value for c in ws[1]] for ws in book])
             self.assertEqual("s", book.worksheets[0]["A2"].data_type)
 
