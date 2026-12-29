@@ -302,6 +302,92 @@ class ServiceClass(unittest.TestCase):
             {"a/Api": self.API % "PayCommand.class", "a/PayCommand": "@Component class PayCommand { %s }" % self.BODY,
              "a/SlowImpl": "@Service class SlowImpl implements PayService {}"}))
 
+    def test_every_way_to_reach_a_service_inside_a_try_block(self):
+        """For example LoanQuoteCommand using PriceCheckService in process()."""
+        service = {"b/PriceCheckService": "public interface PriceCheckService { Res check(Req r); }",
+                   "b/PriceCheckServiceImpl": "@Service public class PriceCheckServiceImpl implements PriceCheckService {}"}
+        for member, code, args in (
+                ("@Autowired private PriceCheckService s;", "res = s.check(r);", ""),
+                ("@Autowired private PriceCheckService s;", "res = retry(() -> s.check(r));", ""),
+                ("@Autowired private PriceCheckService s;", "res = helper.run(s, r);", ""),
+                ("private b.PriceCheckService s;", "res = s.check(r);", ""),
+                ("ObjectProvider<PriceCheckService> s;", "res = s.getObject().check(r);", ""),
+                ("PriceCheckService svc(){ return null; }", "res = svc().check(r);", ""),
+                ("", "res = s.check(r);", ", PriceCheckService s"),
+                ("", "PriceCheckService s = Factory.get(); res = s.check(r);", ""),
+                ("", "PriceCheckService s = new PriceCheckServiceImpl(); res = s.check(r);", ""),
+                ("", 'PriceCheckService s = (PriceCheckService) ctx.getBean("priceCheckServiceImpl"); s.check(r);', ""),
+                ("", "res = ctx.getBean(PriceCheckService.class).check(r);", ""),
+                ("", "res = PriceCheckService.check(r);", ""),
+                ("", "try (PriceCheckService s = f.open()) { res = s.check(r); }", "")):
+            command = f"""import b.*;
+                public class LoanQuoteCommand extends BaseCommand<Req, Res> {{ {member}
+                  @Override public Res process(Req r{args}) throws Exception {{ Res res = null;
+                    try {{ {code} }} catch (Exception e) {{ log.error("x", e); throw new RuntimeException(e); }} return res; }} }}"""
+            for value in ("LoanQuoteCommand.class", '"<loanQuoteCommand>"'):
+                self.assertEqual(("PriceCheckService", "PriceCheckServiceImpl"), self.services(
+                    {**service, "a/Api": self.API % value, "a/LoanQuoteCommand": command}), (member, code))
+
+    LOOKUP = """import b.*;
+        public class LoanQuoteCommand extends BaseCommand { @Override public Res process(Req r) { try {
+          PriceCheckService priceCheckService = (PriceCheckService) BeanFinder.getService(PriceCheckService.BeanKey);
+          return priceCheckService.check(r); } catch (Exception e) { throw new RuntimeException(e); } } }"""
+
+    def test_lookup_by_bean_id_constant(self):
+        """For example BeanFinder.getService(PriceCheckService.BeanKey)."""
+        api = self.API % "LoanQuoteCommand.class"
+        java = {"a/Api": api, "a/LoanQuoteCommand": self.LOOKUP,
+                "b/PriceCheckService": 'public interface PriceCheckService { String BeanKey = "priceBean"; Res check(Req r); }',
+                "b/Fast": "public class Fast implements PriceCheckService {}", "b/Slow": "public class Slow implements PriceCheckService {}"}
+        annotated = {**java, "b/Slow": "@Service(PriceCheckService.BeanKey) public class Slow implements PriceCheckService {}"}
+        in_xml = {**java, "ctx.xml": SPRING % '<bean id="priceBean" class="b.Slow"/>'}
+        for files in (annotated, in_xml):
+            self.assertEqual(("PriceCheckService", "Slow"), self.services(files))
+            self.assertEqual(["Mapped", "Mapped", "Unmapped"], [self.result.status(n) for n in ("PriceCheckService", "Slow", "Fast")])
+            self.assertNotIn("runtime", self.result.log)
+        self.assertEqual(("PriceCheckService", "Undetermined (PriceCheckService: Fast | Slow)"), self.services(java))
+        self.assertEqual(["Undetermined"] * 2, [self.result.status(n) for n in ("Slow", "Fast")])
+        self.assertIn("runtime", self.result.log)
+        del java["b/Fast"]
+        self.assertEqual(("PriceCheckService", "Slow"), self.services(java))
+
+    def test_lookup_when_the_service_is_in_another_repository(self):
+        java = self.LOOKUP.replace("import b.*;", "import com.vendor.PriceCheckService;")
+        self.assertEqual("PriceCheckService", self.services(
+            {"a/Api": self.API % "LoanQuoteCommand.class", "a/LoanQuoteCommand": java})[0])
+
+    def test_lookup_in_a_controller(self):
+        api = rest('@PostMapping("/x") public String x(){ PayService s = (PayService) Beans.getService(PayService.BeanKey); s.pay(); return ""; }')
+        self.assertEqual(("None", "PayServiceImpl"), self.services({"a/Api": api,
+            "a/PayService": 'interface PayService { String BeanKey = "payServiceImpl"; void pay(); }'}))
+
+    def test_service_from_a_library(self):
+        java = "import com.vendor.RateService;\nimport java.util.concurrent.ExecutorService;\nclass PayCommand { RateService r; ExecutorService e; void go(){ r.a(); e.b(); } }"
+        self.assertEqual(("RateService", "Undetermined (RateService: no implementation found)"),
+                         self.services({"a/Api": self.API % "PayCommand.class", "a/PayCommand": java}))
+
+    def test_unused_or_constant_only_is_not_listed(self):
+        java = "class PayCommand { OtherService o; PayService s; int go(){ s.pay(); return OtherService.LIMIT; } }"
+        self.assertEqual("PayService", self.services({"a/Api": self.API % "PayCommand.class", "a/PayCommand": java})[0])
+
+    def test_command_used_without_the_annotation(self):
+        for body in ("c.run();", "bus.send(new PayCommand());", "bus.run(PayCommand.class);"):
+            api = rest('PayCommand c; @PostMapping("/x") public String x(){ %s return ""; }' % body)
+            got = self.services({"a/Api": api, "a/PayCommand": "class PayCommand { %s }" % self.BODY})
+            self.assertEqual("PayService", got[0], body)
+            self.assertIn("PayServiceImpl", got[1], body)
+
+    def test_annotated_command_class_mentioned_by_the_endpoint(self):
+        api = rest('@PostMapping("/x") public String x(){ bus.run(PayCommand.class); return ""; }')
+        self.assertEqual("PayService", self.services({"a/Api": api, "a/PayCommand":
+            '@CommandHandler(command = "<PAY>", validator = "<v>") class PayCommand { %s }' % self.BODY})[0])
+        self.assertEqual(("PAY", "v"), (self.result.row()["Command Class"], self.result.row()["Validation"]))
+
+    def test_command_class_that_cannot_be_found_or_chosen(self):
+        self.assertEqual("Undetermined (gone: command class not found)", self.services({"a/Api": self.API % '"gone"'})[0])
+        self.assertEqual("Undetermined (PayCommand: 2 classes match)", self.services(
+            {"a/Api": self.API % '"PayCommand"', "b/PayCommand": "class PayCommand {}", "c/PayCommand": "class PayCommand {}"})[0])
+
     def test_no_service_called(self):
         self.assertEqual("None", self.services({"a/Api": self.API % "PayCommand.class", "a/PayCommand": "class PayCommand {}"})[0])
 

@@ -42,6 +42,9 @@ CLASSIFICATION_TYPES = {
 # The script prints other wrappers it meets, so you can add them here.
 RESPONSE_WRAPPERS = ("ApiSingleResponse",)
 
+# Methods that fetch a bean by its name, such as getBean("x") or getService(X.BEAN_ID).
+BEAN_LOOKUPS = ("getBean", "getService")
+
 CONFIG_EXTENSIONS    = {".xml", ".properties", ".yml", ".yaml", ".toml", ".ini", ".conf", ".cfg",
                         ".gradle", ".env"}
 DB_SCHEMA_EXTENSIONS = {".sql", ".ddl"}
@@ -678,6 +681,16 @@ class Repository:
                 return found
         return None
 
+    def looked_up(self, file, ctx, span=None):
+        """(class or None, expression) for each lookup by bean name: getBean("x"), getService(X.BEAN_ID)."""
+        found = []
+        pattern = re.compile(rf'\b(?:{"|".join(BEAN_LOOKUPS)})\s*\(\s*("[^"\n]*"|[\w.]+)\s*[,)]')
+        for m in pattern.finditer(file.clean, *(span or (file.code_start,))):
+            if not re.search(r"\.\s*class$", m[1]):
+                names = self.strings(m[1], ctx)
+                found.append((self.type_of_bean(names[0]) if names else None, m[1]))
+        return found
+
     def bean_property(self, bean, name, depth=0):
         """Return (plain value, [referenced beans]), looking at parent beans too."""
         if name in bean.values or name in bean.refs:
@@ -1279,8 +1292,7 @@ class Mapper:
                 if declared and declared.kind != "enum" and declared != ctx and not self.is_validator(declared):
                     found.append((declared, repo.implementations(
                         declared, field, ctx if repo.xml_beans_of.get(ctx) else owner), called))
-            for bean_name in re.findall(r'\bgetBean\s*\(\s*"([^"]+)"', m.owner.file.clean[slice(*m.span)]):
-                target = repo.type_of_bean(bean_name)
+            for target, _ in repo.looked_up(m.owner.file, m.owner, m.span):
                 if target:
                     found.append((target, [target], set()))
         return found
@@ -1372,10 +1384,9 @@ class Mapper:
                 getter = next((g for p in repo.lineage(ctx) for g in p.methods if g.name == count_at[1] and not g.params), None)
                 if getter:
                     add(getter.returns, getter.owner)
-            for bean_name in re.findall(r'\bgetBean\s*\(\s*"([^"]+)"', m.owner.file.clean[slice(*m.span)]):
-                target = repo.type_of_bean(bean_name)
-                if target:
-                    add(target.name, target)
+            for target, _ in repo.looked_up(m.owner.file, m.owner, m.span):
+                if target and any(type_from_name(x.name) == "Service" or x.annotation("Service") for x in repo.lineage(target)):
+                    declared[target] = [target]                # the bean name settles the implementation
         # an interface and its implementation in the same code are one service
         for t in list(declared):
             for parent in repo.lineage(t)[1:]:
@@ -1474,7 +1485,8 @@ class Mapper:
         possible = self.reach(True)
         for rel in settled:
             file = self.repo.java.get(rel)
-            if file and re.search(r'\bClass\s*\.\s*forName\s*\(\s*(?!\s|")|\bgetBean\s*\(\s*(?!\s|"|[\w.]+\.class)', file.masked):
+            if file and (re.search(r'\bClass\s*\.\s*forName\s*\(\s*(?!\s|")', file.masked) or file.types and any(
+                    not target for target, _ in self.repo.looked_up(file, file.types[0]))):
                 warnings.append(f"{rel} picks a class by name at runtime, so some files it uses may be listed as Unmapped")
         result = {}
         for rel in self.repo.files:
@@ -1530,8 +1542,8 @@ class Mapper:
                     visit(repo.pick(source.rpartition(".")[0], file), why)
             for name in re.findall(r'\bforName\s*\(\s*"([\w.$]+)"', file.clean):
                 visit(repo.pick(name.replace("$", "."), file), why)
-            for name in re.findall(r'\bgetBean\s*\(\s*"([^"]+)"', file.clean):
-                visit(repo.type_of_bean(name), why)
+            for target, _ in repo.looked_up(file, file.types[0]) if file.types else []:
+                visit(target, why)
             for note, owner, _ in self.command_handlers:       # validator = "beanName" or a full class name
                 if owner.file is file:
                     for key in ("command", "validator"):
