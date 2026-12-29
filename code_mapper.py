@@ -17,20 +17,30 @@ ADD_EVIDENCE_COLUMN = False
 EXCLUDED_FOLDERS = {".git", ".svn", ".hg", ".idea", ".vscode", ".settings", ".gradle",
                     ".mvn", "target", "build", "bin", "out", "node_modules", "__pycache__"}
 
-# Test sources are listed, but they never count as a mapping.
+# Test classes are not shown: everything in these folders, and Java files elsewhere
+# that import JUnit, TestNG or Mockito. They never count as a mapping either.
 TEST_FOLDERS = ("src/test/", "src/it/")
 
-# Class-name endings (not case sensitive). A name is never accepted as proof: a class
-# that only has the name, without evidence in the code, is reported as Undetermined.
-CONTROLLER_ENDINGS = ("controller", "controllerimpl")
-DAO_ENDINGS        = ("dao", "daoimpl", "repository", "repositoryimpl")
-REQUEST_ENDINGS    = ("request", "requestdto", "requestbean", "requestvo", "requestmodel", "req", "reqdto")
-RESPONSE_ENDINGS   = ("response", "responsedto", "responsebean", "responsevo", "responsemodel", "resp", "respdto")
-CONFIG_ENDINGS     = ("config", "configuration", "configurer")
-COMMAND_ENDINGS    = ("command", "cmd")
-VALIDATOR_ENDINGS  = ("validator", "validatorimpl")
-CONFIG_EXTENSIONS  = {".xml", ".properties", ".yml", ".yaml", ".toml", ".ini", ".conf", ".cfg",
-                      ".gradle", ".env"}
+# Classification types, in the order they are grouped in the file tab, with the filename
+# endings that identify them. Not case sensitive; a trailing "Impl" is ignored, and the ending
+# must be a word of its own (OrderUtil is a Util, Abutil is not). Add endings or types as needed.
+CLASSIFICATION_TYPES = {
+    "Controller":    ("Controller",),
+    "Command":       ("Command", "Cmd", "CommandHandler"),
+    "Service":       ("Service",),
+    "Processor":     ("Processor",),
+    "Builder":       ("Builder",),
+    "Mapper":        ("Mapper",),
+    "DAO":           ("DAO", "Repository"),
+    "DB Schema":     ("Schema",),
+    "Data Request":  ("Request", "RequestDTO", "RequestBean", "RequestVO", "RequestModel", "Req", "ReqDTO"),
+    "Data Response": ("Response", "ResponseDTO", "ResponseBean", "ResponseVO", "ResponseModel", "Resp", "RespDTO"),
+    "Util":          ("Util", "Utils", "Utility", "Utilities"),
+    "Config":        ("Config", "Configuration", "Configurer"),
+}
+CONFIG_EXTENSIONS    = {".xml", ".properties", ".yml", ".yaml", ".toml", ".ini", ".conf", ".cfg",
+                        ".gradle", ".env"}
+DB_SCHEMA_EXTENSIONS = {".sql", ".ddl"}
 # =============================================================================
 """
 Maps a legacy Java / Spring MVC repository to an Excel workbook.
@@ -38,18 +48,21 @@ Maps a legacy Java / Spring MVC repository to an Excel workbook.
 Tab "File Summary"      every file, its classification, and its mapping status
 Tab "Endpoint Mapping"  one row per endpoint URL found in the controllers
 
-Nothing is guessed. Whatever the code does not settle is written as Undetermined,
-with the candidates in brackets where there are any.
+Nothing in the endpoint tab or the mapping status is guessed. Whatever the code does not
+settle is written as Undetermined, with the candidates in brackets where there are any.
 
-Classification
-  Controller     @Controller / @RestController, or a URL is wired to it in Spring XML
-  DAO            @Repository, @Mapper, a Spring Data or DaoSupport parent, a database API
-                 as a field, a MyBatis map, or an interface that only DAOs implement
-  Data Request   an endpoint takes it as its request object
-  Data Response  an endpoint returns it
-  Config         @Configuration and similar, a config file type, or a known XML root
-  Undetermined   only the name points to one of the five, or the file cannot be parsed
-  Other          no evidence for any of the five
+Classification, in this order. It stays blank when none applies.
+  1. The filename ends with one of the CLASSIFICATION_TYPES endings above
+  2. The file type: .sql is DB Schema; .properties, .yml and known XML formats are Config
+  3. The code: annotations such as @RestController, @Service, @Repository or @Configuration,
+     database access, or use by an endpoint as its request or response object
+
+Command Class and Validation
+  Command Class  the command value of @CommandHandler(command = ..., validator = ...)
+  Validation     the types marked @Valid on the endpoint, then the validator value of @CommandHandler
+  An endpoint gets the @CommandHandler that is on its own method or controller, on the
+  implementation it calls, or whose command or request type it uses. A value is shown
+  without quotes, .class or surrounding < >.
 
 Mapping status
   Mapped         a chain of references in the code links an endpoint to the file.
@@ -188,6 +201,18 @@ def type_args(type_text):
 def short_type(type_text):
     text = re.sub(r"\b(?:[a-z_]\w*\.)+(?=[A-Z])", "", type_text)
     return re.sub(r"\s*,\s*", ", ", re.sub(r"\s+", " ", text)).strip()
+
+
+def type_from_name(filename):
+    """Classification type whose ending is the last word of the filename, or ''."""
+    stem = re.sub(r"(?<=\w)Impl$", "", filename.rsplit(".", 1)[0])
+    for label, endings in CLASSIFICATION_TYPES.items():
+        for ending in sorted(endings, key=len, reverse=True):
+            start = len(stem) - len(ending)
+            if start >= 0 and stem.lower().endswith(ending.lower()) and (
+                    start == 0 or stem[start].isupper() or not stem[start - 1].isalpha()):
+                return label
+    return ""
 
 
 def undetermined(detail):
@@ -447,7 +472,11 @@ class Repository:
         self._index()
 
     def is_test(self, rel):
-        return any(("/" + rel).find("/" + folder) >= 0 for folder in TEST_FOLDERS)
+        if any(f"/{folder}" in f"/{rel}" for folder in TEST_FOLDERS):
+            return True
+        file = self.java.get(rel)
+        return bool(file) and bool(re.search(
+            r"^\s*import\s+(?:static\s+)?(?:org\.junit|junit\.framework|org\.testng|org\.mockito)\b", file.masked, re.M))
 
     def _load(self, rel):
         path, low = self.root / rel, rel.lower()
@@ -769,8 +798,13 @@ class Mapper:
         self.repo = repo
         self.endpoints = []
         self.legacy_controllers = set()
+        self.command_handlers, self.linked = self._command_handlers(), set()
         self._annotated_endpoints()
         self._xml_endpoints()
+        loose = [t.name for note, t, _ in self.command_handlers if id(note) not in self.linked]
+        if loose:
+            warnings.append(f"{len(loose)} of {len(self.command_handlers)} @CommandHandler annotations could not be "
+                            f"linked to an endpoint: {', '.join(unique(loose)[:10])}{' ...' if len(unique(loose)) > 10 else ''}")
 
     # ---- finding endpoints
     @staticmethod
@@ -1026,7 +1060,7 @@ class Mapper:
         methods = self.code_of([method], ep.controller)
 
         # Request object, by Spring's own binding rules
-        bodies, forms, unclear, validated = [], [], [], []
+        bodies, forms, unclear = [], [], []
         for p, notes in params:
             names = {a.name for a in notes}
             base, target = simple(p.type), repo.resolve(p.type, owner)
@@ -1043,26 +1077,19 @@ class Mapper:
                         ("java.", "javax.", "jakarta.", "org.springframework.")):
                     unclear.append(p)                          # bound object or a custom argument resolver?
             if names & {"Valid", "Validated"}:
-                ep.validation.append(f"@{'Valid' if 'Valid' in names else 'Validated'} {short_type(p.type)}")
-                named = repo.strings(model.values.get("value") or model.values.get("name") or "", owner) if model else []
-                validated.append(named[0] if named else base[:1].lower() + base[1:])
+                ep.validation.append(short_type(p.type))
             for a in notes:
                 custom = repo.resolve(a.name, owner)
                 if a.name in CONSTRAINTS or (custom and custom.annotation("Constraint")):
                     ep.validation.append(f"@{a.name} {p.name}")
         for p in bodies + forms:
             self.add_type(ep.request, ep.request_types, self.unwrap(p.type), owner)
-            if p in forms:
-                self.add_type(ep.command, [], p.type, owner)
-            elif ends_with(simple(p.type), COMMAND_ENDINGS):
-                self._command(ep, simple(p.type), owner)
         ep.request += [undetermined(short_type(p.type)) for p in unclear]
         if not ep.request:
             self._parsed_request(ep, methods)
 
-        self._command_and_validators(ep, methods, validated)
         self._response(ep, method, versions, methods)
-        self._implementations(ep, methods)
+        self._implementations(ep, methods, versions)
 
     def _parsed_request(self, ep, methods):
         reads_input = False
@@ -1077,67 +1104,90 @@ class Mapper:
         if reads_input and not ep.request:
             ep.request.append(undetermined("read by hand from the servlet request"))
 
-    def _command(self, ep, name, ctx):
-        """A class named ...Command is confirmed only by a handler declared for exactly that type."""
-        repo, command = self.repo, self.repo.resolve(name, ctx)
-        if not command or command.name in ep.command:
-            return
-        handlers = [t for t in repo.types if not t.abstract and any(
-            repo.resolve(a, t) == command for s in t.supers for a in type_args(s))]
-        validators = [h for h in handlers if self.is_validator(h)]
-        handlers = [h for h in handlers if h not in validators]
-        ep.validation += [v.name for v in validators]
-        text = command.name if handlers else undetermined(command.name)
-        if text not in ep.command:
-            ep.command.append(text)
-        ep.handlers.append(handlers)
-
     def is_validator(self, t):
-        return bool(self.repo.super_names(t) & {"Validator", "SmartValidator", "ConstraintValidator"})
+        return ends_with(t.name, ("validator", "validatorimpl")) or bool(
+            self.repo.super_names(t) & {"Validator", "SmartValidator", "ConstraintValidator"})
 
-    def _command_and_validators(self, ep, methods, validated=()):
-        repo = self.repo
+    # ---- @CommandHandler(command = ..., validator = ...)
+    def _command_handlers(self):
+        """Every @CommandHandler in the repository: (annotation, class it is in, method or None)."""
+        found = []
+        for t in self.repo.types:
+            found += [(a, t, None) for a in t.annotations if a.name == "CommandHandler"]
+            found += [(a, t, m) for m in t.methods for a in m.annotations if a.name == "CommandHandler"]
+        return found
+
+    def annotation_values(self, expr, ctx):
+        """Texts of an annotation value: "x", "<x>", X.class, a constant, or a {list} of them."""
+        expr = expr.strip()
+        if expr.startswith("{") and expr.endswith("}"):
+            return [v for part in split_top(expr[1:-1]) for v in self.annotation_values(part, ctx)]
+        if not expr:
+            return []
+        if re.fullmatch(r"[\w.]+\s*\.\s*class", expr):
+            return [short_type(re.sub(r"\s*\.\s*class$", "", expr))]
+        text = (self.repo.strings(expr, ctx) or [""])[0].strip()
+        if '"' not in expr and text == f"<{expr}>":            # a constant that is not in the repository
+            return [undetermined(expr)]
+        inside = re.fullmatch(r"<\s*(.*?)\s*>", text)
+        return [v for v in [inside[1] if inside else text] if v]
+
+    def _find_command_handlers(self, ep, methods, versions, called):
+        """Settled: on the endpoint itself or on what it calls. Else matched by command or request type."""
+        repo, line = self.repo, self.repo.lineage(ep.controller)
+        own = list(versions) + list(methods)
+        called_names = {(t, name) for t, names in called for name in names}
+        called_types = {t for t, _ in called}
+        settled = [h for h in self.command_handlers if h[2] in own or (h[2] is None and h[1] in line)
+                   or (h[2] is None and h[1] in called_types) or (h[2] is not None and (h[1], h[2].name) in called_names)]
+        if settled:
+            return settled, True
+        used, texts = set(ep.request_types), set()
         for m in methods:
             body = m.owner.file.masked[slice(*m.span)]
-            local_names = self.variables(m)
-            fields = {f.name: f.type for t in reversed(repo.lineage(m.owner)) for f in t.fields.values()
-                      if re.search(rf"\b{re.escape(f.name)}\b", body)}
-            variables = {**fields, **{n: k for n, k in local_names.items() if k and k[0] != "="}}
-            names = re.findall(r"(?<![\w.])[A-Z]\w*", body) + [simple(k) for k in variables.values()]
-            for name in unique(names):
-                if ends_with(name, COMMAND_ENDINGS):
-                    self._command(ep, name, m.owner)
-                target = repo.resolve(name, m.owner)
-                if not ends_with(name, VALIDATOR_ENDINGS) and not (target and self.is_validator(target)):
-                    continue
-                users = [re.escape(n) for n, k in variables.items() if simple(k) == name] + [
-                    re.escape(name), rf"new\s+{name}\s*\([^;]*?\)"]
-                called = re.search(rf"\b(?:{'|'.join(users)})\s*\.\s*validate\w*\s*\(", body)
-                label = self._concrete_name(name, m.owner)
-                if called or label.startswith(UNKNOWN):
-                    ep.validation.append(label)
-                else:
-                    ep.validation.append(undetermined(label))
-        for t in repo.lineage(ep.controller):                  # @InitBinder validators run for @Valid parameters
-            for m in t.methods:
-                note = next((a for a in m.annotations if a.name == "InitBinder"), None)
-                if not m.span or not note or not validated:
-                    continue
-                only = repo.strings(note.values.get("value", ""), t)
-                if only and not set(only) & set(validated):
-                    continue
-                for arg in re.findall(r"\b(?:setValidator|addValidators)\s*\(([^;]*)\)\s*;", t.file.masked[slice(*m.span)]):
-                    for part in split_top(arg):
-                        kind = simple(self.infer(part, m))
-                        ep.validation.append(self._concrete_name(kind, t) if kind else undetermined(part))
-        ep.validation = unique(ep.validation)
+            used |= {repo.resolve(n, m.owner) for n in re.findall(r"(?<![\w.])[A-Z]\w*", body)}
+            clean = m.owner.file.clean[slice(*m.span)]
+            texts |= set(re.findall(r'"((?:\\.|[^"\\\n])*)"', clean))
+            for constant in re.findall(r"\b[A-Z]\w*\.[A-Z][A-Z0-9_]*\b(?!\s*\()", body):
+                texts |= set(repo.strings(constant, m.owner))
+        used.discard(None)
+        by_command, by_request = [], []
+        for handler in self.command_handlers:
+            note, t, method = handler
+            expr = note.values.get("command", "")
+            classes = {repo.resolve(n, t) for n in re.findall(r"([\w.]+?)\s*\.\s*class\b", expr)} - {None}
+            values = set(self.annotation_values(expr, t))
+            if classes & used or (not classes and values & (texts | {u.name for u in used})):
+                by_command.append(handler)
+            takes = [p.type for p in method.params] if method else [a for x in t.supers for a in type_args(x)]
+            if {repo.resolve(x, t) for x in takes} & set(ep.request_types):
+                by_request.append(handler)
+        found = by_command or by_request
+        return found, len(found) == 1
 
-    def _concrete_name(self, name, ctx):
-        t = self.repo.resolve(name, ctx)
-        options = [o.name for o in self.repo.concrete(t)] if t and t.abstract else [short_type(name)]
-        if len(options) == 1 and options[0] != "Validator":
-            return options[0]
-        return undetermined(f"{short_type(name)}: {' | '.join(options)}" if len(options) > 1 else short_type(name))
+    def _read_command_handlers(self, ep, found, settled):
+        rows = {"command": [], "validator": []}
+        for note, t, _ in found:
+            self.linked.add(id(note))
+            for key, texts in rows.items():
+                texts += self.annotation_values(note.values.get(key, ""), t)
+        for key, column in (("command", ep.command), ("validator", ep.validation)):
+            texts = unique(rows[key])
+            column += texts if settled or not texts else [undetermined(" | ".join(texts))]
+        if found:
+            ep.handlers.append(unique(t for _, t, _ in found if t not in self.repo.lineage(ep.controller)))
+
+    def _typed_handlers(self, ep, methods):
+        """Command classes the code uses, and the classes declared as Handler<ThatCommand>."""
+        repo = self.repo
+        for m in methods:
+            for name in unique(re.findall(r"(?<![\w.])[A-Z]\w*", m.owner.file.masked[slice(*m.span)])
+                               + [simple(p.type) for p in m.params]):
+                command = repo.resolve(name, m.owner) if ends_with(name, ("command", "cmd")) else None
+                handlers = [t for t in repo.types if command and not t.abstract and not self.is_validator(t) and any(
+                    repo.resolve(a, t) == command for x in t.supers for a in type_args(x))]
+                if handlers and handlers not in ep.handlers:
+                    ep.handlers.append(handlers)
 
     EMPTY_RESPONSE = r"(?:ResponseEntity\s*\.[^;]*?\.\s*build\s*\(\s*\)|new\s+ResponseEntity\s*(?:<[^()]*>)?\s*\(\s*HttpStatus\.\w+\s*\))"
 
@@ -1210,7 +1260,7 @@ class Mapper:
             ep.response.append(undetermined(short_type(method.returns)))
 
     def collaborators(self, methods, ctx):
-        """(declared type, implementation candidates) for each repository object the code calls."""
+        """(declared type, implementation candidates, called methods) for each object the code calls."""
         repo, found = self.repo, []
         for m in methods:
             body = m.owner.file.masked[slice(*m.span)]
@@ -1219,23 +1269,25 @@ class Mapper:
                 owner, field = repo.field_of(m.owner, name)
                 if not field or (name in local_names and not re.search(rf"\bthis\s*\.\s*{name}\b", body)):
                     continue
-                found += [(t, [t]) for t in repo.injected_group(field, owner)]
+                called = set(re.findall(rf"(?<![\w.])(?:this\s*\.\s*)?{re.escape(name)}\s*(?:\.|::)\s*(\w+)", body))
+                found += [(t, [t], called) for t in repo.injected_group(field, owner)]
                 declared = repo.resolve(field.type, owner)
                 if declared and declared.kind != "enum" and declared != ctx and not self.is_validator(declared):
                     found.append((declared, repo.implementations(
-                        declared, field, ctx if repo.xml_beans_of.get(ctx) else owner)))
+                        declared, field, ctx if repo.xml_beans_of.get(ctx) else owner), called))
             for bean_name in re.findall(r'\bgetBean\s*\(\s*"([^"]+)"', m.owner.file.clean[slice(*m.span)]):
                 target = repo.type_of_bean(bean_name)
                 if target:
-                    found.append((target, [target]))
+                    found.append((target, [target], set()))
         return found
 
-    def _implementations(self, ep, methods):
+    def _implementations(self, ep, methods, versions=()):
         data = set(ep.request_types + ep.response_types)
-        validators = " ".join(ep.validation)
-        for declared, options in self.collaborators(methods, ep.controller):
-            if declared in data or re.search(rf"\b{declared.name}\b", validators):
+        called = []
+        for declared, options, names in self.collaborators(methods, ep.controller):
+            if declared in data:
                 continue
+            called += [(t, names) for t in unique([declared] + (options if len(options) == 1 else []))]
             if len(options) == 1:
                 ep.impl.append(options[0].name)
             elif options:
@@ -1244,6 +1296,12 @@ class Mapper:
                 ep.impl.append(declared.name)                  # Spring Data / MyBatis: no class exists
             else:
                 ep.impl.append(undetermined(f"{declared.name}: no implementation found"))
+        found, settled = self._find_command_handlers(ep, methods, versions, called)
+        self._read_command_handlers(ep, found, settled)
+        if settled:                                            # each one applies, none is a mere candidate
+            ep.handlers = [[t] for handlers in ep.handlers for t in handlers if not t.abstract]
+        self._typed_handlers(ep, methods)
+        ep.command, ep.validation = unique(ep.command), unique(ep.validation)
         for handlers in ep.handlers:
             if len(handlers) > 1:
                 ep.impl.append(undetermined(" | ".join(h.name for h in handlers)))
@@ -1263,17 +1321,7 @@ class Mapper:
                     value, ctx = m[1], owner
                     break
         if value:
-            self.add_type(ep.command, [], value, ctx)
             self.add_type(ep.request, ep.request_types, value, ctx)
-        for prop in ("validator", "validators"):
-            value, refs = repo.bean_property(bean, prop) if bean else (None, [])
-            for ref in refs:
-                target = repo.type_of_bean(ref)
-                ep.validation.append(target.name if target else undetermined(ref if isinstance(ref, str) else ref.cls))
-        for owner, body in constructors:
-            for name in re.findall(r"\b(?:setValidators?|addValidator)\s*\(\s*new\s+([\w.]+)", body):
-                ep.validation.append(short_type(name))
-
         methods = [m for p in line for m in p.methods if m.span]
         action = re.sub(r"\.\w+$", "", ep.url.rsplit("/", 1)[-1])
         multi = "MultiActionController" in repo.super_names(t)
@@ -1290,9 +1338,7 @@ class Mapper:
             for m in starts:
                 for p in m.params[2:]:
                     if repo.resolve(p.type, m.owner):
-                        self.add_type(ep.command, [], p.type, m.owner)
                         self.add_type(ep.request, ep.request_types, p.type, m.owner)
-        self._command_and_validators(ep, code)
         pairs, unknown = [], False
         for prop, getter in (("formView", "getFormView"), ("successView", "getSuccessView"), ("viewName", "getViewName")):
             value, _ = repo.bean_property(bean, prop) if bean else (None, [])
@@ -1380,6 +1426,11 @@ class Mapper:
                 visit(repo.pick(name.replace("$", "."), file), why)
             for name in re.findall(r'\bgetBean\s*\(\s*"([^"]+)"', file.clean):
                 visit(repo.type_of_bean(name), why)
+            for note, owner, _ in self.command_handlers:       # validator = "beanName" or a full class name
+                if owner.file is file:
+                    for key in ("command", "validator"):
+                        for name in self.annotation_values(note.values.get(key, ""), owner):
+                            visit(repo.type_of_bean(name) or repo.resolve(name, file), why)
             for t in file.types:
                 for field in t.fields.values():
                     declared = repo.resolve(field.type, t)
@@ -1491,31 +1542,40 @@ def read_properties(path):
 
 # ------------------------------ Classification -------------------------------
 def classify(rel, repo, mapper, requests, responses):
-    """Return (classification, evidence)."""
+    """Return (classification or '', evidence)."""
     name = rel.rsplit("/", 1)[-1]
-    if rel in repo.xml_text:
-        root = repo.xml_root.get(rel)
-        if root in ("mapper", "sqlMap"):
-            return "DAO", "MyBatis / iBatis SQL map"
-        if root in CONFIG_XML_ROOTS:
-            return "Config", f"XML root <{root}>"
-        return UNKNOWN, f"XML root <{root}> is not a known config format" if root else "XML cannot be parsed"
+    named = type_from_name(name)
     if rel not in repo.java:
         dotted = "." + name.lower().rsplit(".", 1)[-1]
-        return ("Config", f"{dotted} file") if dotted in CONFIG_EXTENSIONS else ("Other", "not Java or config")
+        if dotted in DB_SCHEMA_EXTENSIONS or name.lower().endswith(".hbm.xml"):
+            return "DB Schema", "database file type"
+        if rel in repo.xml_text:
+            root = repo.xml_root.get(rel)
+            if root in ("mapper", "sqlMap"):
+                return "Mapper", f"XML root <{root}>"
+            if root == "databaseChangeLog":
+                return "DB Schema", "Liquibase change log"
+            if named:
+                return named, "filename"
+            return ("Config", f"XML root <{root}>") if root in CONFIG_XML_ROOTS else ("", f"XML root <{root}> is not a known format")
+        if dotted in CONFIG_EXTENSIONS:
+            return "Config", f"{dotted} file"
+        return "", "not a Java, database or config file"
+    if named:
+        return named, "filename"
     file = repo.java[rel]
-    if repo.is_test(rel):
-        return "Other", "test source"
-    if name in ("package-info.java", "module-info.java"):
-        return "Other", "no class inside"
     if not file.types or file.masked.count("{") != file.masked.count("}"):
-        return UNKNOWN, "no class could be read from it"
+        return "", "no class could be read from it"
     stem = name.rsplit(".", 1)[0]
     t = next((x for x in file.types if x.name == stem), file.types[0])
     if repo.annotated(t, "Controller", "RestController"):
         return "Controller", "controller annotation"
     if t in mapper.legacy_controllers:
         return "Controller", "a URL is wired to it in Spring XML"
+    if t.annotation("Mapper"):
+        return "Mapper", "@Mapper"
+    if t.annotation("Service"):
+        return "Service", "@Service"
     if repo.dao_evidence(t):
         return "DAO", repo.dao_evidence(t)
     if repo.annotated(t, "Configuration", "SpringBootApplication", "ConfigurationProperties"):
@@ -1523,11 +1583,7 @@ def classify(rel, repo, mapper, requests, responses):
     used = [label for label, group in (("Data Request", requests), ("Data Response", responses)) if t in group]
     if used:
         return ", ".join(used), "used so by an endpoint"
-    for label, endings in (("Controller", CONTROLLER_ENDINGS), ("DAO", DAO_ENDINGS), ("Data Request", REQUEST_ENDINGS),
-                           ("Data Response", RESPONSE_ENDINGS), ("Config", CONFIG_ENDINGS)):
-        if ends_with(t.name, endings):
-            return UNKNOWN, f"only the name suggests {label}"
-    return "Other", "no evidence for the five classes"
+    return "", "neither the filename nor the code identifies it"
 
 
 # ----------------------------------- Excel -----------------------------------
@@ -1568,10 +1624,14 @@ def main():
 
     files = []
     for rel in repo.files:
+        if repo.is_test(rel):
+            continue
         kind, kind_why = classify(rel, repo, mapper, requests, responses)
         mapping, mapping_why = status[rel]
         files.append([rel.rsplit("/", 1)[-1], kind, rel, mapping]
-                     + ([f"{kind}: {kind_why}. {mapping}: {mapping_why}."] if ADD_EVIDENCE_COLUMN else []))
+                     + ([f"{kind or 'Not identified'}: {kind_why}. {mapping}: {mapping_why}."] if ADD_EVIDENCE_COLUMN else []))
+    order = {label: i for i, label in enumerate(CLASSIFICATION_TYPES)}
+    files.sort(key=lambda f: (order.get(f[1].split(",")[0], len(order)), f[1], f[0].lower(), f[2]))
     headers = ["URL", "Command Class", "Validation", "Request Object", "Response Object", "Impl Class"]
     widths = [48, 30, 38, 34, 38, 38]
     if ADD_CONTROLLER_COLUMNS:
@@ -1593,6 +1653,9 @@ def main():
     count = lambda value: sum(f[3] == value for f in files)
     print(f"Files: {len(files)}  mapped: {count('Mapped')}  unmapped: {count('Unmapped')}  "
           f"undetermined: {count(UNKNOWN)}  endpoints: {len(rows)}")
+    hidden = len(repo.files) - len(files)
+    if hidden:
+        print(f"Test files not shown: {hidden}")
     if not rows:
         print("No Spring endpoints were found, so every status is Undetermined. Check REPOSITORY_FOLDER and the framework.")
     for message in unique(warnings):

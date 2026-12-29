@@ -62,48 +62,60 @@ def rest(body, extra=""):
 
 
 class Classification(unittest.TestCase):
-    def test_name_alone_is_never_enough(self):
-        r = run({"a/Api": rest('@GetMapping("/x") public String x(){return "";}'),
-                 "a/FooController": "class FooController {}", "a/FooDao": "class FooDao {}",
-                 "a/FooRequest": "class FooRequest {}", "a/FooResponse": "class FooResponse {}",
-                 "a/FooConfig": "class FooConfig {}"})
-        for name in ("FooController", "FooDao", "FooRequest", "FooResponse", "FooConfig"):
-            self.assertEqual("Undetermined", r.kind(name), name)
-            self.assertIn("name", r.file(name)["Evidence"])
+    def test_filename_decides(self):
+        names = {"OrderController": "Controller", "OrderDao": "DAO", "OrderDAOImpl": "DAO", "OrderRepository": "DAO",
+                 "OrderRequest": "Data Request", "OrderResponseDTO": "Data Response", "AppConfig": "Config",
+                 "OrderBuilder": "Builder", "DbSchema": "DB Schema", "DateUtils": "Util", "StringUtil": "Util",
+                 "OrderProcessor": "Processor", "OrderMapper": "Mapper", "OrderCommand": "Command",
+                 "OrderCommandHandler": "Command", "OrderService": "Service", "OrderServiceImpl": "Service"}
+        r = run({f"a/{n}": f"class {n} {{}}" for n in names})
+        self.assertEqual(names, {n: r.kind(n) for n in names})
 
-    def test_code_evidence_without_helpful_names(self):
+    def test_ending_must_be_a_word_and_at_the_end(self):
+        names = ("Abutil", "Subcommand", "ServiceException", "UtilityPole", "Impl")
+        r = run({f"a/{n}": f"class {n} {{}}" for n in names})
+        self.assertEqual({None}, {r.kind(n) for n in names})
+
+    def test_not_identified_is_blank(self):
+        r = run({"a/Plain": "class Plain {}", "a/Broken": "clas Broken {}", "readme.md": "", "data.xml": "<rows/>",
+                 "bad.xml": "<beans><"})
+        self.assertEqual({None}, {f["Classification"] for f in r.files})
+
+    def test_code_evidence_when_the_filename_does_not_tell(self):
         r = run({"a/Api": rest('@PostMapping("/x") public Out x(@RequestBody In in){return s.go(in);} Store s;'),
-                 "a/In": "class In {}", "a/Out": "class Out {}",
+                 "a/In": "class In {}", "a/Out": "class Out {}", "a/Doc": "@Service class Doc {}",
                  "a/Store": "@Repository class Store { Out go(In i){return null;} }",
-                 "a/Jdbc": "class Jdbc { private JdbcTemplate t; }",
-                 "a/Setup": "@Configuration class Setup {}", "a/Plain": "class Plain {}"})
-        self.assertEqual(["Controller", "Data Request", "Data Response", "DAO", "DAO", "Config", "Other"],
-                         [r.kind(n) for n in ("Api", "In", "Out", "Store", "Jdbc", "Setup", "Plain")])
+                 "a/Jdbc": "class Jdbc { private JdbcTemplate t; }", "a/Setup": "@Configuration class Setup {}"})
+        self.assertEqual(["Controller", "Data Request", "Data Response", "Service", "DAO", "DAO", "Config"],
+                         [r.kind(n) for n in ("Api", "In", "Out", "Doc", "Store", "Jdbc", "Setup")])
 
     def test_same_class_as_request_and_response_keeps_both(self):
         r = run({"a/Api": rest('@PostMapping("/x") public Doc x(@RequestBody Doc d){return d;}'), "a/Doc": "class Doc {}"})
         self.assertEqual("Data Request, Data Response", r.kind("Doc"))
 
-    def test_dao_interface_follows_its_implementation(self):
-        r = run({"a/Store": "interface Store {}", "a/S1": "@Repository class S1 implements Store {}"})
-        self.assertEqual("DAO", r.kind("Store"))
+    def test_other_file_types(self):
+        r = run({"beans.xml": SPRING % "", "app.yml": "a: 1", "create_tables.sql": "", "Order.hbm.xml": "<hibernate-mapping/>",
+                 "Orders.xml": '<mapper namespace="a.B"/>'})
+        self.assertEqual(["Config", "Config", "DB Schema", "DB Schema", "Mapper"], [
+            r.kind(n) for n in ("beans", "app", "create_tables", "Order.hbm", "Orders")])
 
     def test_spring_data_repository_interface(self):
         r = run({"a/Vets": "import org.springframework.data.repository.Repository;\ninterface Vets extends Repository<Vet, Long> {}",
                  "a/Other": "import com.vendor.Repository;\ninterface Other extends Repository<Vet, Long> {}"})
-        self.assertEqual(["DAO", "Other"], [r.kind("Vets"), r.kind("Other")])
+        self.assertEqual(["DAO", None], [r.kind("Vets"), r.kind("Other")])
 
-    def test_service_with_jdbc_is_not_called_a_dao(self):
-        r = run({"a/S": "@Service class S { JdbcTemplate t; }"})
-        self.assertEqual("Other", r.kind("S"))
+    def test_rows_are_grouped_by_type_with_blanks_last(self):
+        r = run({"a/ZService": "class ZService {}", "a/APlain": "class APlain {}", "a/BUtil": "class BUtil {}",
+                 "a/AService": "class AService {}", "a/CUtil": "class CUtil {}", "a/XController": "class XController {}"})
+        self.assertEqual(["XController", "AService", "ZService", "BUtil", "CUtil", "APlain"],
+                         [f["Filename"][:-5] for f in r.files])
 
-    def test_xml_needs_a_known_root(self):
-        r = run({"beans.xml": SPRING % "", "data.xml": "<rows/>", "bad.xml": "<beans><"})
-        self.assertEqual(["Config", "Undetermined", "Undetermined"], [r.kind(n) for n in ("beans", "data", "bad")])
-
-    def test_unparsed_java_is_undetermined(self):
-        for text in ("clas Api {}", 'class Api { void f() { "'):
-            self.assertEqual("Undetermined", run({"a/Api": text}).kind("Api"), text)
+    def test_test_classes_are_not_shown(self):
+        r = run({"a/Foo": "class Foo {}", "a/LatestTest": "class LatestTest {}",
+                 "src/test/java/a/FooTest.java": "package a; class FooTest {}",
+                 "a/FooSpec": "import org.junit.Test;\nclass FooSpec { @Test public void t(){} }"})
+        self.assertEqual(["Foo.java", "LatestTest.java"], [f["Filename"] for f in r.files])
+        self.assertIn("Test files not shown: 2", r.log)
 
 
 class ImplClass(unittest.TestCase):
@@ -182,38 +194,71 @@ class DuplicateClasses(unittest.TestCase):
         self.assertEqual(["Mapped", "Unmapped"], [f["Mapped / Unmapped"] for f in r.files if f["Filename"] == "In.java"])
 
 
-class CommandAndValidation(unittest.TestCase):
-    def test_command_by_name_only_is_undetermined(self):
-        r = run({"a/Api": rest('@GetMapping("/x") public String x(){ new GoCommand(); return ""; }'),
-                 "a/GoCommand": "class GoCommand {}"})
-        self.assertEqual("Undetermined (GoCommand)", r.row()["Command Class"])
+class CommandHandlerAnnotation(unittest.TestCase):
+    FILES = {"a/Req": "class Req {}", "a/GoCommand": "class GoCommand {}", "a/GoValidator": "class GoValidator {}"}
 
-    def test_command_with_typed_handler(self):
-        r = run({"a/Api": rest('Bus bus; @GetMapping("/x") public String x(){ bus.send(new GoCommand()); return ""; }'),
-                 "a/Bus": "class Bus {}", "a/GoCommand": "class GoCommand {}",
-                 "a/GoHandler": "@Component class GoHandler implements Handler<GoCommand> {}"})
-        self.assertEqual("GoCommand", r.row()["Command Class"])
-        self.assertEqual("Bus, GoHandler", r.row()["Impl Class"])
+    def columns(self, files, url="/x"):
+        self.result = run({**self.FILES, **files})
+        row = self.result.row(url)
+        return row["Command Class"], row["Validation"], row["Impl Class"]
 
-    def test_form_object_is_the_command(self):
-        r = run({"a/Api": rest('@PostMapping("/x") public String x(@Valid F f){return "";}'), "a/F": "class F {}"})
-        self.assertEqual(("F", "F", "@Valid F"), tuple(r.row()[c] for c in ("Command Class", "Request Object", "Validation")))
+    def test_valid_prefix_is_removed(self):
+        self.assertEqual(("None", "Req", "None"), self.columns(
+            {"a/Api": rest('@PostMapping("/x") public String x(@Valid @RequestBody Req r){return "";}')}))
 
-    def test_validator_that_validates(self):
-        for body, want in (("v.validate(1);", "V1Validator"), ("v.toString();", "Undetermined (V1Validator)")):
-            r = run({"a/Api": rest(f'V1Validator v; @GetMapping("/x") public String x(){{ {body} return ""; }}'),
-                     "a/V1Validator": "@Component class V1Validator { void validate(Object o){} }"})
-            self.assertEqual(want, r.row()["Validation"])
+    def test_on_the_controller_method_in_every_notation(self):
+        for command, validator, want in (
+                ('"goCommand"', '"goValidator"', ("goCommand", "goValidator")),
+                ('"<goCommand>"', '"< goValidator >"', ("goCommand", "goValidator")),
+                ("GoCommand.class", "a.GoValidator.class", ("GoCommand", "GoValidator")),
+                ("K.C", '{"v1", "v2"}', ("fromConstant", "v1, v2")),
+                ("Gone.C", '""', ("Undetermined (Gone.C)", "None"))):
+            java = rest(f'@CommandHandler(command = {command}, validator = {validator}) @PostMapping("/x") public String x(){{return "";}}')
+            got = self.columns({"a/Api": java, "a/K": 'class K { static final String C = "fromConstant"; }'})
+            self.assertEqual(want, got[:2], command)
 
-    def test_init_binder_only_applies_to_its_validated_attribute(self):
-        java = ('@InitBinder("pet") void b(WebDataBinder b){ b.setValidator(new PetValidator()); }'
-                '@GetMapping("/none") public String n(Owner o){return "";}'
-                '@PostMapping("/owner") public String o(@Valid Owner o){return "";}'
-                '@PostMapping("/pet") public String p(@Valid Pet p){return "";}')
-        r = run({"a/Api": rest(java), "a/Owner": "class Owner {}", "a/Pet": "class Pet {}",
-                 "a/PetValidator": "class PetValidator implements Validator {}"})
-        self.assertEqual(["None", "@Valid Owner", "@Valid Pet, PetValidator"],
-                         [r.row(u)["Validation"] for u in ("/none", "/owner", "/pet")])
+    def test_valid_type_comes_before_the_validator(self):
+        self.assertEqual("Req, goV", self.columns({"a/Api": rest(
+            '@CommandHandler(validator = "goV") @PostMapping("/x") public String x(@Valid Req r){return "";}')})[1])
+
+    def test_on_the_implementation_that_is_called(self):
+        files = {"a/Api": rest('Svc s; @PostMapping("/x") public String x(){ return s.go(); }'),
+                 "a/Svc": "interface Svc { String go(); }",
+                 "a/Real": '@Service @CommandHandler(command = "<go>", validator = "<v>") class Real implements Svc {}'}
+        self.assertEqual(("go", "v", "Real"), self.columns(files))
+        files["a/Real"] = ('@Service class Real implements Svc { @CommandHandler(command = "go") public String go(){return "";}'
+                           ' @CommandHandler(command = "stop") public String stop(){return "";} }')
+        self.assertEqual("go", self.columns(files)[0])
+        self.assertIn("1 of 2 @CommandHandler", self.result.log)
+
+    BUS = 'Bus bus; @PostMapping("/x") public String x(@RequestBody Req r){ bus.send(%s); return ""; }'
+
+    def test_linked_by_the_command_the_endpoint_sends(self):
+        for sent, command in (("new GoCommand()", "GoCommand.class"), ('"go"', '"go"'), ("K.GO", "K.GO")):
+            got = self.columns({"a/Api": rest(self.BUS % sent), "a/Bus": "class Bus {}", "a/K": 'class K { static final String GO = "go"; }',
+                                "a/H1": f"@CommandHandler(command = {command}, validator = GoValidator.class) class H1 {{}}",
+                                "a/H2": '@CommandHandler(command = "other") class H2 {}'})
+            self.assertEqual((("GoCommand" if "GoC" in sent else "go"), "GoValidator", "Bus, H1"), got)
+            self.assertEqual(["Mapped", "Unmapped", "Mapped"], [self.result.status(n) for n in ("H1", "H2", "GoValidator")])
+
+    def test_linked_by_the_request_type(self):
+        self.assertEqual(("go", "v", "Bus, H1"), self.columns({
+            "a/Api": rest(self.BUS % "r"), "a/Bus": "class Bus {}",
+            "a/H1": '@CommandHandler(command = "go", validator = "v") class H1 implements Handler<Req, Res> {}'}))
+
+    def test_two_handlers_for_one_command_are_undetermined(self):
+        got = self.columns({"a/Api": rest(self.BUS % "new GoCommand()"), "a/Bus": "class Bus {}",
+                            "a/H1": '@CommandHandler(command = GoCommand.class, validator = "v1") class H1 {}',
+                            "a/H2": '@CommandHandler(command = GoCommand.class, validator = "v2") class H2 {}'})
+        self.assertEqual(("Undetermined (GoCommand)", "Undetermined (v1 | v2)", "Bus, Undetermined (H1 | H2)"), got)
+
+    def test_without_the_annotation_there_is_no_command(self):
+        self.assertEqual("None", self.columns({"a/Api": rest(self.BUS % "new GoCommand()"), "a/Bus": "class Bus {}"})[0])
+
+    def test_validator_bean_named_in_text_is_mapped(self):
+        self.columns({"a/Api": rest('@CommandHandler(validator = "goV") @PostMapping("/x") public String x(){return "";}'),
+                      "a/GoValidator": '@Component("goV") class GoValidator {}'})
+        self.assertEqual("Mapped", self.result.status("GoValidator"))
 
 
 class RequestAndResponse(unittest.TestCase):
@@ -336,7 +381,7 @@ class OldSpringXml(unittest.TestCase):
             <property name="successView" value="done"/><property name="svc" ref="s"/></bean>
             <bean id="v" class="a.V"/><bean id="s" class="a.S2"/>''')})
         row = r.row()
-        self.assertEqual(("F", "V", "F", "View: done", "S2"), tuple(
+        self.assertEqual(("None", "None", "F", "View: done", "S2"), tuple(
             row[c] for c in ("Command Class", "Validation", "Request Object", "Response Object", "Impl Class")))
         self.assertEqual(["Unmapped", "Mapped"], [r.status("S1"), r.status("S2")])
         self.assertEqual("Controller", r.kind("C"))
@@ -353,7 +398,7 @@ class OldSpringXml(unittest.TestCase):
                 "a/F": "class F {}"}
         for prop, want in (("", "F"), ('<property name="methodNameResolver" ref="r"/>', "Undetermined")):
             r = run({**java, "mvc.xml": SPRING % (URLS % '<prop key="/x/list.do">m</prop>' + f'<bean id="m" class="a.M">{prop}</bean>')})
-            self.assertEqual(want, r.row("/x/list.do")["Command Class"])
+            self.assertEqual(want, r.row("/x/list.do")["Request Object"])
 
 
 class Endpoints(unittest.TestCase):

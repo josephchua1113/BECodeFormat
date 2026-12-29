@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+code_mapping_*.xlsx
+~$*.xlsx
+.env
+.claude/settings.local.json
