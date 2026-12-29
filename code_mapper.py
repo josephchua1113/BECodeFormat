@@ -6,7 +6,7 @@ OUTPUT_FOLDER     = r"C:\path\to\output"
 # Keep the r before the quote, and do not end a path with a backslash.
 
 # ----------------------------- Optional settings -----------------------------
-# True adds HTTP Method, Controller and Controller Method after the six columns
+# True adds HTTP Method, Controller and Controller Method after the main columns
 # of the endpoint tab. Useful when one URL serves both GET and POST.
 ADD_CONTROLLER_COLUMNS = False
 
@@ -38,6 +38,10 @@ CLASSIFICATION_TYPES = {
     "Util":          ("Util", "Utils", "Utility", "Utilities"),
     "Config":        ("Config", "Configuration", "Configurer"),
 }
+# Response wrappers that are peeled off: ApiSingleResponse<DataResponse> is shown as DataResponse.
+# The script prints other wrappers it meets, so you can add them here.
+RESPONSE_WRAPPERS = ("ApiSingleResponse",)
+
 CONFIG_EXTENSIONS    = {".xml", ".properties", ".yml", ".yaml", ".toml", ".ini", ".conf", ".cfg",
                         ".gradle", ".env"}
 DB_SCHEMA_EXTENSIONS = {".sql", ".ddl"}
@@ -57,9 +61,13 @@ Classification, in this order. It stays blank when none applies.
   3. The code: annotations such as @RestController, @Service, @Repository or @Configuration,
      database access, or use by an endpoint as its request or response object
 
-Command Class and Validation
+Command Class, Validation, Service Class and Impl Class
   Command Class  the command value of @CommandHandler(command = ..., validator = ...)
-  Validation     the types marked @Valid on the endpoint, then the validator value of @CommandHandler
+  Validation     the validator value of the same @CommandHandler
+  Service Class  the services called in the command class: the class named by the command value,
+                 or the class that carries the @CommandHandler. A service is a class or interface
+                 whose name ends in Service, or that is marked @Service
+  Impl Class     the implementations the endpoint calls, and those behind the Service Class
   An endpoint gets the @CommandHandler that is on its own method or controller, on the
   implementation it calls, or whose command or request type it uses. A value is shown
   without quotes, .class or surrounding < >.
@@ -99,12 +107,9 @@ HTTP_ANNOTATIONS = {"RequestMapping": "", "GetMapping": "GET", "PostMapping": "P
 BEAN_ANNOTATIONS = {"Service", "Component", "Repository", "Controller", "RestController", "Named"}
 # Containers that are peeled off to reach the real request / response object.
 WRAPPERS = {"ResponseEntity", "HttpEntity", "RequestEntity", "Mono", "CompletableFuture", "Future",
-            "Callable", "DeferredResult", "WebAsyncTask", "ListenableFuture", "CompletionStage", "Optional"}
+            "Callable", "DeferredResult", "WebAsyncTask", "ListenableFuture", "CompletionStage", "Optional"} | set(RESPONSE_WRAPPERS)
 OPAQUE = {"", "?", "Object"} | WRAPPERS
 VIEW_TYPES = {"ModelAndView", "View", "RedirectView"}
-CONSTRAINTS = {"NotNull", "NotBlank", "NotEmpty", "Min", "Max", "Size", "Pattern", "Email", "Positive",
-               "PositiveOrZero", "Negative", "Past", "Future", "Digits", "DecimalMin", "DecimalMax",
-               "Range", "Length"}
 LEGACY_HANDLERS = {"handle", "handleRequest", "handleRequestInternal", "onSubmit", "doSubmitAction",
                    "formBackingObject", "referenceData", "processFormSubmission", "showForm",
                    "processFinish", "processCancel", "onBindAndValidate"}
@@ -790,6 +795,7 @@ class Endpoint:
     def __init__(self, url, http, controller, handler):
         self.url, self.http, self.controller, self.handler = url, http, controller, handler
         self.command, self.validation, self.request, self.response, self.impl = [], [], [], [], []
+        self.services = []
         self.request_types, self.response_types, self.views, self.handlers = [], [], [], []
 
 
@@ -938,7 +944,7 @@ class Mapper:
                 return ""                                      # new X().other() is not an X
             if m[1] in WRAPPERS:
                 args = split_top(expr[m.end():close])
-                return again(args[0]) if len(args) > 1 else ""
+                return again(args[0]) if len(args) > 1 or (args and m[1] in RESPONSE_WRAPPERS) else ""
             return m[1] + (m[2] if m[2] and m[2] != "<>" else "")
         m = re.fullmatch(r"\(\s*([A-Z][\w.<>, ]*)\s*\)\s*[\w.]+(?:\([\s\S]*\))?", expr)
         if m:
@@ -1076,12 +1082,6 @@ class Mapper:
                 elif target and target.kind != "enum" or not target and source and not source.startswith(
                         ("java.", "javax.", "jakarta.", "org.springframework.")):
                     unclear.append(p)                          # bound object or a custom argument resolver?
-            if names & {"Valid", "Validated"}:
-                ep.validation.append(short_type(p.type))
-            for a in notes:
-                custom = repo.resolve(a.name, owner)
-                if a.name in CONSTRAINTS or (custom and custom.annotation("Constraint")):
-                    ep.validation.append(f"@{a.name} {p.name}")
         for p in bodies + forms:
             self.add_type(ep.request, ep.request_types, self.unwrap(p.type), owner)
         ep.request += [undetermined(short_type(p.type)) for p in unclear]
@@ -1197,7 +1197,7 @@ class Mapper:
         base = simple(declared)
         as_body = any(a.name == "ResponseBody" for v in versions for a in v.annotations) or any(
             repo.annotated(t, "RestController", "ResponseBody") for t in repo.lineage(ep.controller)
-        ) or simple(method.returns) in ("ResponseEntity", "HttpEntity")
+        ) or simple(method.returns) in ("ResponseEntity", "HttpEntity") + tuple(RESPONSE_WRAPPERS)
         if base in VIEW_TYPES or (base == "String" and not as_body):
             pairs, unknown = self.view_arguments(methods), False
             if base == "String":
@@ -1281,6 +1281,35 @@ class Mapper:
                     found.append((target, [target], set()))
         return found
 
+    def implementation_text(self, declared, options):
+        if len(options) == 1:
+            return options[0].name
+        if options:
+            return undetermined(f"{declared.name}: {' | '.join(t.name for t in options)}")
+        if self.repo.dao_evidence(declared):
+            return declared.name                               # Spring Data / MyBatis: no class exists
+        return undetermined(f"{declared.name}: no implementation found")
+
+    def _services(self, found):
+        """(service, implementations) called in the command classes of these @CommandHandler annotations."""
+        repo, result = self.repo, []
+        for note, holder, method in found:
+            places = []
+            for name in self.annotation_values(note.values.get("command", ""), holder):
+                command = repo.type_of_bean(name) or repo.resolve(name, holder)
+                options = repo.concrete(command) if command else []
+                places += [(options[0], None)] if len(options) == 1 else []
+            if not any(repo.annotated(p, "Controller", "RestController") for p in repo.lineage(holder)):
+                places.append((holder, method))
+            for t, only in places:
+                starts = [only] if only else [m for p in repo.lineage(t) for m in p.methods if m.span]
+                for declared, options, _ in self.collaborators(self.code_of(starts, t), t):
+                    if type_from_name(declared.name) == "Service" or any(
+                            x.annotation("Service") for x in [declared] + options):
+                        if (declared, options) not in result:
+                            result.append((declared, options))
+        return result
+
     def _implementations(self, ep, methods, versions=()):
         data = set(ep.request_types + ep.response_types)
         called = []
@@ -1288,24 +1317,22 @@ class Mapper:
             if declared in data:
                 continue
             called += [(t, names) for t in unique([declared] + (options if len(options) == 1 else []))]
-            if len(options) == 1:
-                ep.impl.append(options[0].name)
-            elif options:
-                ep.impl.append(undetermined(f"{declared.name}: {' | '.join(t.name for t in options)}"))
-            elif self.repo.dao_evidence(declared):
-                ep.impl.append(declared.name)                  # Spring Data / MyBatis: no class exists
-            else:
-                ep.impl.append(undetermined(f"{declared.name}: no implementation found"))
+            ep.impl.append(self.implementation_text(declared, options))
         found, settled = self._find_command_handlers(ep, methods, versions, called)
         self._read_command_handlers(ep, found, settled)
         if settled:                                            # each one applies, none is a mere candidate
             ep.handlers = [[t] for handlers in ep.handlers for t in handlers if not t.abstract]
         self._typed_handlers(ep, methods)
+        services = self._services(found)
+        names = unique(declared.name for declared, _ in services)
+        ep.services = names if settled or not names else [undetermined(" | ".join(names))]
         ep.command, ep.validation = unique(ep.command), unique(ep.validation)
         for handlers in ep.handlers:
             if len(handlers) > 1:
                 ep.impl.append(undetermined(" | ".join(h.name for h in handlers)))
             ep.impl += [h.name for h in handlers] if len(handlers) == 1 else []
+        if settled:
+            ep.impl += [self.implementation_text(declared, options) for declared, options in services]
         ep.impl = unique(ep.impl)
 
     def _describe_legacy(self, ep, t, bean):
@@ -1327,7 +1354,7 @@ class Mapper:
         multi = "MultiActionController" in repo.super_names(t)
         starts = [m for m in methods if m.name == action] if multi else [m for m in methods if m.name in LEGACY_HANDLERS]
         if not starts or (multi and bean and any(repo.bean_property(bean, "methodNameResolver"))):
-            ep.command = ep.validation = ep.request = ep.response = ep.impl = [UNKNOWN]
+            ep.command = ep.validation = ep.request = ep.response = ep.services = ep.impl = [UNKNOWN]
             ep.handler = UNKNOWN                               # the code does not show which method runs
             return
         ep.handler = ", ".join(unique(m.name for m in starts))
@@ -1632,14 +1659,14 @@ def main():
                      + ([f"{kind or 'Not identified'}: {kind_why}. {mapping}: {mapping_why}."] if ADD_EVIDENCE_COLUMN else []))
     order = {label: i for i, label in enumerate(CLASSIFICATION_TYPES)}
     files.sort(key=lambda f: (order.get(f[1].split(",")[0], len(order)), f[1], f[0].lower(), f[2]))
-    headers = ["URL", "Command Class", "Validation", "Request Object", "Response Object", "Impl Class"]
-    widths = [48, 30, 38, 34, 38, 38]
+    headers = ["URL", "Command Class", "Validation", "Request Object", "Response Object", "Service Class", "Impl Class"]
+    widths = [48, 30, 34, 34, 38, 34, 38]
     if ADD_CONTROLLER_COLUMNS:
         headers += ["HTTP Method", "Controller", "Controller Method"]
         widths += [14, 34, 30]
     rows = []
     for ep in sorted(mapper.endpoints, key=lambda e: (e.url, e.http, e.controller.name)):
-        row = [ep.url] + [", ".join(v) or NO_VALUE for v in (ep.command, ep.validation, ep.request, ep.response, ep.impl)]
+        row = [ep.url] + [", ".join(v) or NO_VALUE for v in (ep.command, ep.validation, ep.request, ep.response, ep.services, ep.impl)]
         rows.append(row + [ep.http or "Any", ep.controller.name, ep.handler] if ADD_CONTROLLER_COLUMNS else row)
 
     book = Workbook()
@@ -1653,6 +1680,10 @@ def main():
     count = lambda value: sum(f[3] == value for f in files)
     print(f"Files: {len(files)}  mapped: {count('Mapped')}  unmapped: {count('Unmapped')}  "
           f"undetermined: {count(UNKNOWN)}  endpoints: {len(rows)}")
+    wrapped = unique(m[1] for ep in mapper.endpoints for text in ep.response
+                     for m in [re.match(r"(\w*Response\w*)<", text)] if m)
+    if wrapped:
+        print(f"Responses shown with a wrapper: {', '.join(wrapped)}. Add a name to RESPONSE_WRAPPERS to show only its content.")
     hidden = len(repo.files) - len(files)
     if hidden:
         print(f"Test files not shown: {hidden}")

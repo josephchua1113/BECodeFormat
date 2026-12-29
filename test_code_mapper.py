@@ -202,9 +202,9 @@ class CommandHandlerAnnotation(unittest.TestCase):
         row = self.result.row(url)
         return row["Command Class"], row["Validation"], row["Impl Class"]
 
-    def test_valid_prefix_is_removed(self):
-        self.assertEqual(("None", "Req", "None"), self.columns(
-            {"a/Api": rest('@PostMapping("/x") public String x(@Valid @RequestBody Req r){return "";}')}))
+    def test_request_is_not_shown_as_validation(self):
+        self.assertEqual(("None", "None", "None"), self.columns(
+            {"a/Api": rest('@PostMapping("/x") public String x(@Valid @RequestBody Req r, @Min(1) int n){return "";}')}))
 
     def test_on_the_controller_method_in_every_notation(self):
         for command, validator, want in (
@@ -217,8 +217,8 @@ class CommandHandlerAnnotation(unittest.TestCase):
             got = self.columns({"a/Api": java, "a/K": 'class K { static final String C = "fromConstant"; }'})
             self.assertEqual(want, got[:2], command)
 
-    def test_valid_type_comes_before_the_validator(self):
-        self.assertEqual("Req, goV", self.columns({"a/Api": rest(
+    def test_only_the_validator_is_shown(self):
+        self.assertEqual("goV", self.columns({"a/Api": rest(
             '@CommandHandler(validator = "goV") @PostMapping("/x") public String x(@Valid Req r){return "";}')})[1])
 
     def test_on_the_implementation_that_is_called(self):
@@ -261,7 +261,71 @@ class CommandHandlerAnnotation(unittest.TestCase):
         self.assertEqual("Mapped", self.result.status("GoValidator"))
 
 
+class ServiceClass(unittest.TestCase):
+    PARTS = {"a/PayService": "interface PayService { void pay(); }", "a/PayDao": "@Repository class PayDao { void save(){} }",
+             "a/PayServiceImpl": "@Service class PayServiceImpl implements PayService { public void pay(){} }",
+             "a/OtherService": "@Service class OtherService { void other(){} }"}
+    API = rest('@CommandHandler(command = %s, validator = "v") @PostMapping("/x") public String x(){return "";}')
+    BODY = "PayService s; PayDao d; OtherService unused; void execute(){ s.pay(); d.save(); }"
+
+    def services(self, files):
+        self.result = run({**self.PARTS, **files})
+        row = self.result.row()
+        return row["Service Class"], row["Impl Class"]
+
+    def test_called_in_the_class_named_by_command(self):
+        for value in ("PayCommand.class", '"payCommand"', '"<PayCommand>"'):
+            self.assertEqual(("PayService", "PayServiceImpl"), self.services(
+                {"a/Api": self.API % value, "a/PayCommand": "@Component class PayCommand { %s }" % self.BODY}), value)
+            self.assertEqual("Mapped", self.result.status("PayServiceImpl"), value)
+
+    def test_called_in_the_class_with_the_annotation(self):
+        api = rest('Bus bus; @PostMapping("/x") public String x(){ bus.send(new PayCommand()); return ""; }')
+        self.assertEqual(("PayService", "Bus, PayHandler, PayServiceImpl"), self.services(
+            {"a/Api": api, "a/Bus": "class Bus {}", "a/PayCommand": "class PayCommand { int amount; }",
+             "a/PayHandler": "@CommandHandler(command = PayCommand.class) class PayHandler { %s }" % self.BODY}))
+
+    def test_only_the_annotated_method_counts(self):
+        api = rest('Bus bus; @PostMapping("/x") public String x(){ bus.send(new PayCommand()); return ""; }')
+        handler = ("class PayHandler { PayService s; OtherService o; @CommandHandler(command = PayCommand.class) "
+                   "void a(){ s.pay(); } void b(){ o.other(); } }")
+        self.assertEqual("PayService", self.services({"a/Api": api, "a/Bus": "class Bus {}", "a/PayCommand": "class PayCommand {}",
+                                                      "a/PayHandler": handler})[0])
+
+    def test_service_called_through_the_parent_class(self):
+        self.assertEqual("PayService", self.services({
+            "a/Api": self.API % "PayCommand.class", "a/PayCommand": "class PayCommand extends Base {}",
+            "a/Base": "abstract class Base { PayService s; void execute(){ s.pay(); } }"})[0])
+
+    def test_two_implementations_are_undetermined(self):
+        self.assertEqual(("PayService", "Undetermined (PayService: PayServiceImpl | SlowImpl)"), self.services(
+            {"a/Api": self.API % "PayCommand.class", "a/PayCommand": "@Component class PayCommand { %s }" % self.BODY,
+             "a/SlowImpl": "@Service class SlowImpl implements PayService {}"}))
+
+    def test_no_service_called(self):
+        self.assertEqual("None", self.services({"a/Api": self.API % "PayCommand.class", "a/PayCommand": "class PayCommand {}"})[0])
+
+    def test_service_called_by_the_controller_is_not_from_the_command(self):
+        self.assertEqual(("None", "PayServiceImpl"), self.services(
+            {"a/Api": rest('PayService s; @PostMapping("/x") public String x(){ s.pay(); return ""; }')}))
+
+
 class RequestAndResponse(unittest.TestCase):
+    def test_api_single_response_is_peeled_off(self):
+        wrapper = {"a/ApiSingleResponse": "class ApiSingleResponse<T> { T data; }", "a/ApiListResponse": "class ApiListResponse<T> {}"}
+        for returns, body, want in (
+                ("ApiSingleResponse<Out>", "null", "Out"), ("ResponseEntity<ApiSingleResponse<Out>>", "null", "Out"),
+                ("ApiSingleResponse<List<Out>>", "null", "List<Out>"), ("ApiSingleResponse<String>", "null", "String"),
+                ("ResponseEntity<?>", "ResponseEntity.ok(new ApiSingleResponse<>(new Out()))", "Out"),
+                ("ApiSingleResponse", "lib.make()", "Undetermined (ApiSingleResponse)"),
+                ("ApiListResponse<Out>", "null", "ApiListResponse<Out>")):
+            code = f'@GetMapping("/x") public {returns} x(){{ return {body}; }}'
+            self.assertEqual(want, self.response(code, wrapper), returns)
+
+    def test_other_wrappers_are_reported(self):
+        r = run({"a/Api": rest('@GetMapping("/x") public ApiListResponse<Out> x(){return null;}')})
+        self.assertIn("ApiListResponse. Add a name to RESPONSE_WRAPPERS", r.log)
+
     def response(self, code, files=None):
         return run({"a/Api": rest(code), "a/Out": "class Out {}", "a/Alt": "class Alt {}", **(files or {})}).row()["Response Object"]
 
@@ -422,7 +486,8 @@ class Endpoints(unittest.TestCase):
                 mapper.main()
             book = openpyxl.load_workbook(next(Path(folder, "out").glob("*.xlsx")))
             self.assertEqual([["Filename", "Classification", "Filepath", "Mapped / Unmapped"],
-                              ["URL", "Command Class", "Validation", "Request Object", "Response Object", "Impl Class"]],
+                              ["URL", "Command Class", "Validation", "Request Object", "Response Object",
+                               "Service Class", "Impl Class"]],
                              [[c.value for c in ws[1]] for ws in book])
             self.assertEqual("s", book.worksheets[0]["A2"].data_type)
 
