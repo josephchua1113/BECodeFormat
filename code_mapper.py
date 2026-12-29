@@ -64,9 +64,12 @@ Classification, in this order. It stays blank when none applies.
 Command Class, Validation, Service Class and Impl Class
   Command Class  the command value of @CommandHandler(command = ..., validator = ...)
   Validation     the validator value of the same @CommandHandler
-  Service Class  the services called in the command class: the class named by the command value,
-                 or the class that carries the @CommandHandler. A service is a class or interface
-                 whose name ends in Service, or that is marked @Service
+  Service Class  the services used in the command class: the class named by the command value, the
+                 class that carries the @CommandHandler, or a class whose filename makes it a
+                 Command and that the endpoint uses. A service is a class or interface whose name
+                 ends in Service, or that is marked @Service. It counts as a field, parameter, local
+                 variable, static call, new object, getBean or getter, and also when the class
+                 itself is not in the repository
   Impl Class     the implementations the endpoint calls, and those behind the Service Class
   An endpoint gets the @CommandHandler that is on its own method or controller, on the
   implementation it calls, or whose command or request type it uses. A value is shown
@@ -1157,7 +1160,8 @@ class Mapper:
             expr = note.values.get("command", "")
             classes = {repo.resolve(n, t) for n in re.findall(r"([\w.]+?)\s*\.\s*class\b", expr)} - {None}
             values = set(self.annotation_values(expr, t))
-            if classes & used or (not classes and values & (texts | {u.name for u in used})):
+            names = {n for u in used for n in (u.name, u.name[:1].lower() + u.name[1:])}
+            if classes & used or t in used or (not classes and values & (texts | names)):
                 by_command.append(handler)
             takes = [p.type for p in method.params] if method else [a for x in t.supers for a in type_args(x)]
             if {repo.resolve(x, t) for x in takes} & set(ep.request_types):
@@ -1290,25 +1294,100 @@ class Mapper:
             return declared.name                               # Spring Data / MyBatis: no class exists
         return undetermined(f"{declared.name}: no implementation found")
 
-    def _services(self, found):
-        """(service, implementations) called in the command classes of these @CommandHandler annotations."""
-        repo, result = self.repo, []
+    def classes_named(self, name, ctx):
+        """Classes that a command text can mean: a bean name, a visible class, or a class name in the repository."""
+        found = self.repo.type_of_bean(name) or self.repo.resolve(name, ctx)
+        wanted = {name, name[:1].upper() + name[1:]}
+        return [found] if found else [t for t in self.repo.types if t.name in wanted or t.fqn == name]
+
+    def _used_commands(self, methods, called):
+        """Command classes the endpoint itself calls or mentions."""
+        used = [t for t, _ in called]
+        for m in methods:
+            names = re.findall(r"(?<![\w.])[A-Z]\w*", m.owner.file.masked[slice(*m.span)])
+            used += [self.repo.resolve(n, m.owner) for n in names]
+        return [t for t in unique(used) if type_from_name(t.name) == "Command"]
+
+    def _services(self, found, commands):
+        """({service: [implementation texts]}, [problems]) for the command classes of one endpoint."""
+        repo, places, problems = self.repo, [], []
         for note, holder, method in found:
-            places = []
-            for name in self.annotation_values(note.values.get("command", ""), holder):
-                command = repo.type_of_bean(name) or repo.resolve(name, holder)
-                options = repo.concrete(command) if command else []
-                places += [(options[0], None)] if len(options) == 1 else []
-            if not any(repo.annotated(p, "Controller", "RestController") for p in repo.lineage(holder)):
+            on_controller = any(repo.annotated(p, "Controller", "RestController") for p in repo.lineage(holder))
+            if not on_controller:
                 places.append((holder, method))
-            for t, only in places:
-                starts = [only] if only else [m for p in repo.lineage(t) for m in p.methods if m.span]
-                for declared, options, _ in self.collaborators(self.code_of(starts, t), t):
-                    if type_from_name(declared.name) == "Service" or any(
-                            x.annotation("Service") for x in [declared] + options):
-                        if (declared, options) not in result:
-                            result.append((declared, options))
-        return result
+            for name in self.annotation_values(note.values.get("command", ""), holder):
+                named = self.classes_named(name, holder)
+                options = unique(o for t in named for o in repo.concrete(t))
+                if len(options) == 1:
+                    places.append((options[0], None))
+                elif options:
+                    problems.append(undetermined(f"{name}: {len(options)} classes match"))
+                elif on_controller and not commands and not name.startswith(UNKNOWN):
+                    problems.append(undetermined(f"{name}: command class not found"))
+        places += [(o, None) for t in commands for o in repo.concrete(t) if len(repo.concrete(t)) == 1]
+        services = {}
+        for t, only in places:
+            if (t, None) in places and only:
+                continue                                       # the whole class is read anyway
+            starts = [only] if only else [m for p in repo.lineage(t) for m in p.methods if m.span]
+            for name, texts in self._services_in(self.code_of(starts, t), t).items():
+                services[name] = unique(services.get(name, []) + texts)
+        return services, unique(problems)
+
+    def _services_in(self, methods, ctx):
+        """Services used by this code, however the code gets hold of them."""
+        repo, declared, outside = self.repo, {}, {}
+
+        def add(type_text, owner, field=None):
+            for name in re.findall(r"[\w.]+", type_text):
+                t, last = repo.resolve(name, owner), name.split(".")[-1]
+                if t:
+                    options = repo.implementations(t, field or Field(name, "", "", []), ctx if repo.xml_beans_of.get(ctx) else owner)
+                    if type_from_name(t.name) == "Service" or any(x.annotation("Service") for x in [t] + options):
+                        if t not in declared or field and len(options) == 1:
+                            declared[t] = options
+                elif type_from_name(last) == "Service":        # from a library or another repository
+                    source = name if "." in name else owner.file.imports.get(last, "")
+                    if not source.startswith(("java.", "javax.", "jakarta.", "org.springframework.")) and last not in (
+                            "ExecutorService", "ScheduledExecutorService", "CompletionService"):
+                        outside[last] = [undetermined(f"{last}: no implementation found")]
+
+        for m in methods:
+            body = m.owner.file.masked[slice(*m.span)]
+            words = set(re.findall(r"(?<![\w.])(?:this\s*\.\s*)?(\w+)\b(?!\s*\()", body))
+            local_names = self.variables(m)
+            for word in sorted(words):
+                owner, field = repo.field_of(m.owner, word)
+                if field and (word not in local_names or re.search(rf"\bthis\s*\.\s*{word}\b", body)):
+                    add(field.type, owner, field if simple(field.type) not in CONTAINERS else None)
+                    for t in repo.injected_group(field, owner):
+                        add(t.name, t)
+            for p in m.params:
+                if p.name in words:
+                    add(p.type, m.owner)
+            # class names in the code, except a mere constant such as OrderService.LIMIT
+            for name in re.findall(r"(?<![\w.])(?:[a-z_]\w*\.)*[A-Z]\w*\b(?!\s*\.\s*[A-Z][A-Z0-9_]*\b(?!\s*\())", body):
+                add(name, m.owner)
+            for count_at in re.finditer(r"(?:(?<![\w.])|\bthis\s*\.\s*)(\w+)\s*\(\s*\)\s*\.", body):
+                getter = next((g for p in repo.lineage(ctx) for g in p.methods if g.name == count_at[1] and not g.params), None)
+                if getter:
+                    add(getter.returns, getter.owner)
+            for bean_name in re.findall(r'\bgetBean\s*\(\s*"([^"]+)"', m.owner.file.clean[slice(*m.span)]):
+                target = repo.type_of_bean(bean_name)
+                if target:
+                    add(target.name, target)
+        # an interface and its implementation in the same code are one service
+        for t in list(declared):
+            for parent in repo.lineage(t)[1:]:
+                if parent in declared and t in declared:
+                    group = [x for x in declared if x is not parent and parent in repo.lineage(x)]
+                    declared[parent] = [x for x in group if not x.abstract] or declared[parent]
+                    several = len(declared[parent]) > 1
+                    outside[parent.name] = [x.name for x in declared[parent]] if several else None
+                    for x in group:
+                        del declared[x]
+        result = {t.name: outside.get(t.name) or [self.implementation_text(t, options)] for t, options in declared.items()}
+        return {**result, **{n: texts for n, texts in outside.items() if texts and n not in result}}
 
     def _implementations(self, ep, methods, versions=()):
         data = set(ep.request_types + ep.response_types)
@@ -1323,16 +1402,16 @@ class Mapper:
         if settled:                                            # each one applies, none is a mere candidate
             ep.handlers = [[t] for handlers in ep.handlers for t in handlers if not t.abstract]
         self._typed_handlers(ep, methods)
-        services = self._services(found)
-        names = unique(declared.name for declared, _ in services)
-        ep.services = names if settled or not names else [undetermined(" | ".join(names))]
+        services, problems = self._services(found, self._used_commands(methods, called))
+        names = list(services)
+        ep.services = (names if settled or not found or not names else [undetermined(" | ".join(names))]) + problems
         ep.command, ep.validation = unique(ep.command), unique(ep.validation)
         for handlers in ep.handlers:
             if len(handlers) > 1:
                 ep.impl.append(undetermined(" | ".join(h.name for h in handlers)))
             ep.impl += [h.name for h in handlers] if len(handlers) == 1 else []
-        if settled:
-            ep.impl += [self.implementation_text(declared, options) for declared, options in services]
+        if settled or not found:
+            ep.impl += [text for texts in services.values() for text in texts]
         ep.impl = unique(ep.impl)
 
     def _describe_legacy(self, ep, t, bean):
@@ -1457,7 +1536,7 @@ class Mapper:
                 if owner.file is file:
                     for key in ("command", "validator"):
                         for name in self.annotation_values(note.values.get(key, ""), owner):
-                            visit(repo.type_of_bean(name) or repo.resolve(name, file), why)
+                            visit_options(self.classes_named(name, file), why)
             for t in file.types:
                 for field in t.fields.values():
                     declared = repo.resolve(field.type, t)
