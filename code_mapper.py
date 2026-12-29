@@ -36,20 +36,25 @@ CLASSIFICATION_TYPES = {
     "DB Schema":     ("Schema",),
     "Data Request":  ("Request", "Req", "ReqDTO"),
     "Data Response": ("Response", "Resp", "RespDTO"),
+    "Error Response": (),
     "Error":         ("Error",),
     "Util":          ("Util", "Utils", "Utility", "Utilities"),
     "Config":        ("Config", "Configuration", "Configurer"),
 }
 # Words that classify a Java file wherever they are in the name: TokenRequestBody is a Data Request.
-# With several of them the first in this list wins, so ErrorResponse is an Error.
+# With several of them the first in this list wins.
 CLASSIFICATION_WORDS = {"Error": ("Error",), "Data Request": ("Request",), "Data Response": ("Response",)}
+
+# Words that together make a type of their own: ErrorResponse and ErrorService are Error Response.
+# An ErrorService that a command imports still shows in the Service Class column.
+CLASSIFICATION_WORD_PAIRS = {"Error Response": (("Error", "Response"), ("Error", "Service"))}
 
 # A Java file is an Entity when it is in one of these folders or its name starts with one of these.
 ENTITY_FOLDERS  = ("entity", "entities")
 ENTITY_PREFIXES = ("tpib",)
 
 # True: an ending of another type wins over the words and entity rules above, so RequestMapper is
-# a Mapper, ErrorService a Service and TpibUserRepository a DAO. False: the words and entity rules win.
+# a Mapper, ErrorMapper a Mapper and TpibUserRepository a DAO. False: the words and entity rules win.
 ENDING_WINS = True
 
 # Response wrappers that are peeled off: ApiSingleResponse<DataResponse> is shown as DataResponse.
@@ -76,7 +81,8 @@ Classification, in this order. It stays blank when none applies.
   1. Java files marked @Entity, @Embeddable or @MappedSuperclass are Entity
   2. The filename ends with one of the CLASSIFICATION_TYPES endings above
   3. Java files in an entity folder, or with an entity prefix, are Entity
-  4. Java files with Error, Request or Response anywhere in the name
+  4. Java files with Error, Request or Response anywhere in the name. Error together with
+     Response or Service is Error Response, and ErrorService is so despite its ending
   5. The file type: .sql is DB Schema; .properties, .yml and known XML formats are Config
   6. The code: annotations such as @RestController, @Service, @Repository or @Configuration,
      database access, or use by an endpoint as its request or response object
@@ -244,15 +250,27 @@ def type_from_name(filename):
     return ""
 
 
+def has_word(filename, word):
+    """True when the word is anywhere in the filename: ErrorCode and Errors have Error, Errorless has not."""
+    stem = filename.rsplit(".", 1)[0]
+    for m in re.finditer(re.escape(word), stem, re.I):
+        starts = m.start() == 0 or stem[m.start()].isupper() or not stem[m.start() - 1].isalpha()
+        if starts and re.match(r"s?(?![a-z])", stem[m.end():]):
+            return True
+    return False
+
+
 def type_from_word(filename):
     """Classification type of a word anywhere in the filename, or ''."""
-    stem = filename.rsplit(".", 1)[0]
-    for label, words in CLASSIFICATION_WORDS.items():
-        for word in words:
-            for m in re.finditer(re.escape(word), stem, re.I):
-                starts = m.start() == 0 or stem[m.start()].isupper() or not stem[m.start() - 1].isalpha()
-                if starts and re.match(r"s?(?![a-z])", stem[m.end():]):  # ErrorCode, Errors, not Errorless
-                    return label
+    return next((label for label, words in CLASSIFICATION_WORDS.items() if any(has_word(filename, w) for w in words)), "")
+
+
+def type_from_pair(filename, ending=""):
+    """Type of a pair of words in the filename, or ''. With an ending, only pairs that contain that ending."""
+    for label, pairs in CLASSIFICATION_WORD_PAIRS.items():
+        for pair in pairs:
+            if all(has_word(filename, w) for w in pair) and (not ending or ending in map(type_from_name, pair)):
+                return label
     return ""
 
 
@@ -264,12 +282,13 @@ def java_type(rel, main_type):
     ending = type_from_name(name)
     strong = bool(ending) and ending not in CLASSIFICATION_WORDS
     if strong and ENDING_WINS:
-        return ending, "filename ending"
+        pair = type_from_pair(name, ending)
+        return (pair, "words in the filename") if pair else (ending, "filename ending")
     if {part.lower() for part in folder.split("/")} & {f.lower() for f in ENTITY_FOLDERS}:
         return "Entity", "entity folder"
     if name.lower().startswith(tuple(p.lower() for p in ENTITY_PREFIXES)):
         return "Entity", "entity prefix"
-    word = type_from_word(name)
+    word = type_from_pair(name) or type_from_word(name)
     if word:
         return word, "word in the filename"
     return ending, "filename ending"
@@ -579,7 +598,7 @@ class Repository:
                 name = file.rel.rsplit("/", 1)[-1]
                 main_type = next((t for t in file.types if t.name == name[:-5]), file.types[0])
                 named = java_type(file.rel, main_type)[0]
-                if named == "Service" or (not named and main_type.annotation("Service")
+                if named == "Service" or (named in CLASSIFICATION_WORD_PAIRS and type_from_name(name) == "Service") or (not named and main_type.annotation("Service")
                                           and not self.annotated(main_type, "Controller", "RestController")):
                     self.services.add(main_type)
 

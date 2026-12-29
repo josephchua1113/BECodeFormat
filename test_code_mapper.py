@@ -92,16 +92,23 @@ class Classification(unittest.TestCase):
         self.assertEqual(want, self.kinds(want))
 
     def test_two_words_take_the_first_in_the_list(self):
-        want = {"a/ErrorResponse": "Error", "a/RequestErrorInfo": "Error", "a/RequestResponseLog": "Data Request"}
+        want = {"a/RequestErrorInfo": "Error", "a/RequestResponseLog": "Data Request"}
+        self.assertEqual(want, self.kinds(want))
+
+    def test_error_response_is_a_type_of_its_own(self):
+        want = {"a/ErrorResponse": "Error Response", "a/ApiErrorResponseBody": "Error Response", "a/ResponseError": "Error Response",
+                "a/ErrorService": "Error Response", "a/ErrorServiceImpl": "Error Response", "a/ErrorLogService": "Error Response",
+                "a/ErrorCode": "Error", "a/ErrorMapper": "Mapper", "a/ErrorResponseMapper": "Mapper",
+                "a/RequestService": "Service", "a/TokenResponse": "Data Response", "a/TerrorService": "Service"}
         self.assertEqual(want, self.kinds(want))
 
     def test_another_ending_wins_over_words_and_entity_rules(self):
-        want = {"a/RequestMapper": "Mapper", "a/ErrorService": "Service", "a/ResponseBuilder": "Builder",
+        want = {"a/RequestMapper": "Mapper", "a/ErrorMapper": "Mapper", "a/ResponseBuilder": "Builder",
                 "a/TpibUserRepository": "DAO", "a/entity/DateUtil": "Util"}
         self.assertEqual(want, self.kinds(want))
         mapper.ENDING_WINS = False
         try:
-            self.assertEqual({"a/RequestMapper": "Data Request", "a/ErrorService": "Error", "a/ResponseBuilder": "Data Response",
+            self.assertEqual({"a/RequestMapper": "Data Request", "a/ErrorMapper": "Error", "a/ResponseBuilder": "Data Response",
                               "a/TpibUserRepository": "Entity", "a/entity/DateUtil": "Entity"}, self.kinds(want))
         finally:
             mapper.ENDING_WINS = True
@@ -429,6 +436,11 @@ class ServiceClass(unittest.TestCase):
                            ("import b.*;\nclass PayCommand { }", "None"),
                            ('class PayCommand { /* PayService */ String s = "PayService"; }', "None")):
             self.assertEqual(want, self.command_file(java)[0], java)
+
+    def test_error_service_is_still_a_service_class(self):
+        extra = {"b/ErrorService": "public interface ErrorService {}", "b/ErrorServiceImpl": "@Service public class ErrorServiceImpl implements ErrorService {}"}
+        self.assertEqual(("ErrorService", "ErrorServiceImpl"), self.command_file("import b.ErrorService;\nclass PayCommand { }", extra))
+        self.assertEqual("Error Response", self.result.kind("ErrorService"))
 
     def test_only_services_of_the_file_tab_count(self):
         extra = {"b/AuditMapper": "@Service public class AuditMapper {}"}
