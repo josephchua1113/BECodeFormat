@@ -32,12 +32,26 @@ CLASSIFICATION_TYPES = {
     "Builder":       ("Builder",),
     "Mapper":        ("Mapper",),
     "DAO":           ("DAO", "Repository"),
+    "Entity":        ("Entity",),
     "DB Schema":     ("Schema",),
-    "Data Request":  ("Request", "RequestDTO", "RequestBean", "RequestVO", "RequestModel", "Req", "ReqDTO"),
-    "Data Response": ("Response", "ResponseDTO", "ResponseBean", "ResponseVO", "ResponseModel", "Resp", "RespDTO"),
+    "Data Request":  ("Request", "Req", "ReqDTO"),
+    "Data Response": ("Response", "Resp", "RespDTO"),
+    "Error":         ("Error",),
     "Util":          ("Util", "Utils", "Utility", "Utilities"),
     "Config":        ("Config", "Configuration", "Configurer"),
 }
+# Words that classify a Java file wherever they are in the name: TokenRequestBody is a Data Request.
+# With several of them the first in this list wins, so ErrorResponse is an Error.
+CLASSIFICATION_WORDS = {"Error": ("Error",), "Data Request": ("Request",), "Data Response": ("Response",)}
+
+# A Java file is an Entity when it is in one of these folders or its name starts with one of these.
+ENTITY_FOLDERS  = ("entity", "entities")
+ENTITY_PREFIXES = ("tpib",)
+
+# True: an ending of another type wins over the words and entity rules above, so RequestMapper is
+# a Mapper, ErrorService a Service and TpibUserRepository a DAO. False: the words and entity rules win.
+ENDING_WINS = True
+
 # Response wrappers that are peeled off: ApiSingleResponse<DataResponse> is shown as DataResponse.
 # The script prints other wrappers it meets, so you can add them here.
 RESPONSE_WRAPPERS = ("ApiSingleResponse",)
@@ -59,9 +73,12 @@ Nothing in the endpoint tab or the mapping status is guessed. Whatever the code 
 settle is written as Undetermined, with the candidates in brackets where there are any.
 
 Classification, in this order. It stays blank when none applies.
-  1. The filename ends with one of the CLASSIFICATION_TYPES endings above
-  2. The file type: .sql is DB Schema; .properties, .yml and known XML formats are Config
-  3. The code: annotations such as @RestController, @Service, @Repository or @Configuration,
+  1. Java files marked @Entity, @Embeddable or @MappedSuperclass are Entity
+  2. The filename ends with one of the CLASSIFICATION_TYPES endings above
+  3. Java files in an entity folder, or with an entity prefix, are Entity
+  4. Java files with Error, Request or Response anywhere in the name
+  5. The file type: .sql is DB Schema; .properties, .yml and known XML formats are Config
+  6. The code: annotations such as @RestController, @Service, @Repository or @Configuration,
      database access, or use by an endpoint as its request or response object
 
 Command Class, Validation, Service Class and Impl Class
@@ -225,6 +242,37 @@ def type_from_name(filename):
                     start == 0 or stem[start].isupper() or not stem[start - 1].isalpha()):
                 return label
     return ""
+
+
+def type_from_word(filename):
+    """Classification type of a word anywhere in the filename, or ''."""
+    stem = filename.rsplit(".", 1)[0]
+    for label, words in CLASSIFICATION_WORDS.items():
+        for word in words:
+            for m in re.finditer(re.escape(word), stem, re.I):
+                starts = m.start() == 0 or stem[m.start()].isupper() or not stem[m.start() - 1].isalpha()
+                if starts and re.match(r"s?(?![a-z])", stem[m.end():]):  # ErrorCode, Errors, not Errorless
+                    return label
+    return ""
+
+
+def java_type(rel, main_type):
+    """(classification or '', evidence) of a Java file by its name, folder and entity annotations."""
+    folder, _, name = rel.rpartition("/")
+    if main_type and main_type.annotation("Entity", "Embeddable", "MappedSuperclass"):
+        return "Entity", "entity annotation"
+    ending = type_from_name(name)
+    strong = bool(ending) and ending not in CLASSIFICATION_WORDS
+    if strong and ENDING_WINS:
+        return ending, "filename ending"
+    if {part.lower() for part in folder.split("/")} & {f.lower() for f in ENTITY_FOLDERS}:
+        return "Entity", "entity folder"
+    if name.lower().startswith(tuple(p.lower() for p in ENTITY_PREFIXES)):
+        return "Entity", "entity prefix"
+    word = type_from_word(name)
+    if word:
+        return word, "word in the filename"
+    return ending, "filename ending"
 
 
 def undetermined(detail):
@@ -530,7 +578,7 @@ class Repository:
             if file.types and not self.is_test(file.rel):
                 name = file.rel.rsplit("/", 1)[-1]
                 main_type = next((t for t in file.types if t.name == name[:-5]), file.types[0])
-                named = type_from_name(name)
+                named = java_type(file.rel, main_type)[0]
                 if named == "Service" or (not named and main_type.annotation("Service")
                                           and not self.annotated(main_type, "Controller", "RestController")):
                     self.services.add(main_type)
@@ -1699,13 +1747,14 @@ def classify(rel, repo, mapper, requests, responses):
         if dotted in CONFIG_EXTENSIONS:
             return "Config", f"{dotted} file"
         return "", "not a Java, database or config file"
-    if named:
-        return named, "filename"
     file = repo.java[rel]
+    main_type = next((x for x in file.types if x.name == name[:-5]), file.types[0] if file.types else None)
+    named, why = java_type(rel, main_type)
+    if named:
+        return named, why
     if not file.types or file.masked.count("{") != file.masked.count("}"):
         return "", "no class could be read from it"
-    stem = name.rsplit(".", 1)[0]
-    t = next((x for x in file.types if x.name == stem), file.types[0])
+    t = main_type
     if repo.annotated(t, "Controller", "RestController"):
         return "Controller", "controller annotation"
     if t in mapper.legacy_controllers:

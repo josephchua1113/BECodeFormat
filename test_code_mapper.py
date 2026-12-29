@@ -76,6 +76,50 @@ class Classification(unittest.TestCase):
         r = run({f"a/{n}": f"class {n} {{}}" for n in names})
         self.assertEqual({None}, {r.kind(n) for n in names})
 
+    def kinds(self, names, code="class %s {}"):
+        r = run({n: code % n.rsplit("/", 1)[-1] for n in names})
+        return {n: r.kind(n.rsplit("/", 1)[-1]) for n in names}
+
+    def test_error_request_response_anywhere_in_the_name(self):
+        want = {"a/TokenRequestBody": "Data Request", "a/RequestToken": "Data Request", "a/TokenResponseBody": "Data Response",
+                "a/ResponseDTO": "Data Response", "a/ErrorCode": "Error", "a/ApiErrorDetail": "Error", "a/HTTPError": "Error",
+                "a/ERROR_CODES": "Error", "a/ErrorsList": "Error", "a/ErrorStatus": "Error", "a/RequestScope": "Data Request",
+                "a/PayReq": "Data Request"}
+        self.assertEqual(want, self.kinds(want))
+
+    def test_part_of_another_word_does_not_count(self):
+        want = dict.fromkeys(("a/Terrorist", "a/RequestedItem", "a/Correspondence", "a/Responsebility"))
+        self.assertEqual(want, self.kinds(want))
+
+    def test_two_words_take_the_first_in_the_list(self):
+        want = {"a/ErrorResponse": "Error", "a/RequestErrorInfo": "Error", "a/RequestResponseLog": "Data Request"}
+        self.assertEqual(want, self.kinds(want))
+
+    def test_another_ending_wins_over_words_and_entity_rules(self):
+        want = {"a/RequestMapper": "Mapper", "a/ErrorService": "Service", "a/ResponseBuilder": "Builder",
+                "a/TpibUserRepository": "DAO", "a/entity/DateUtil": "Util"}
+        self.assertEqual(want, self.kinds(want))
+        mapper.ENDING_WINS = False
+        try:
+            self.assertEqual({"a/RequestMapper": "Data Request", "a/ErrorService": "Error", "a/ResponseBuilder": "Data Response",
+                              "a/TpibUserRepository": "Entity", "a/entity/DateUtil": "Entity"}, self.kinds(want))
+        finally:
+            mapper.ENDING_WINS = True
+
+    def test_entity_by_folder_prefix_and_ending(self):
+        want = {"a/entity/Card": "Entity", "a/Entities/sub/Account": "Entity", "a/TpibUser": "Entity", "a/TPIB_CARD": "Entity",
+                "a/tpibLimit": "Entity", "a/CardEntity": "Entity", "a/entity/RequestLog": "Entity", "a/TpibErrorLog": "Entity",
+                "a/MyTpib": None, "a/identity/Person": None}
+        self.assertEqual(want, self.kinds(want))
+
+    def test_entity_annotation_settles_it(self):
+        want = {"a/SystemConfig": "Entity", "a/entity/JobProcessor": "Entity", "a/Plain": "Entity"}
+        self.assertEqual(want, self.kinds(want, "@Entity @Table class %s {}"))
+
+    def test_word_and_entity_rules_are_for_java_files(self):
+        r = run({"error-pages.xml": "<web-app/>", "tpib_user.sql": "", "entity/readme.md": ""})
+        self.assertEqual(["Config", "DB Schema", None], [r.kind(n) for n in ("error-pages", "tpib_user", "readme")])
+
     def test_not_identified_is_blank(self):
         r = run({"a/Plain": "class Plain {}", "a/Broken": "clas Broken {}", "readme.md": "", "data.xml": "<rows/>",
                  "bad.xml": "<beans><"})
